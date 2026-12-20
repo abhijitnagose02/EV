@@ -1,0 +1,7 @@
+node_modules/
+.expo/
+dist/
+.env
+.env*.local
+voltfleet/ML/.venv/
+voltfleet/ML/runs/

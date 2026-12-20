@@ -1,0 +1,39 @@
+version: '3.9'
+services:
+  postgres:
+    image: timescale/timescaledb-ha:pg16
+    environment:
+      POSTGRES_DB: smartev_fleet
+      POSTGRES_USER: volt_user
+      POSTGRES_PASSWORD: volt_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/migrations:/docker-entrypoint-initdb.d
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  optimizer-worker:
+    build: ../services/optimizer-worker
+    ports:
+      - "8000:8000"
+    environment:
+      PYTHONUNBUFFERED: "1"
+
+  api-gateway:
+    build: ../services/api-gateway
+    ports:
+      - "4000:4000"
+    environment:
+      PORT: "4000"
+      DATABASE_URL: postgres://volt_user:volt_dev_password@postgres:5432/smartev_fleet
+      REDIS_URL: redis://redis:6379
+      OPTIMIZER_URL: http://optimizer-worker:8000
+      JWT_SECRET: replace-in-production
+    depends_on:
+      - postgres
+      - redis
+      - optimizer-worker
