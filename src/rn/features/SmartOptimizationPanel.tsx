@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -82,6 +82,7 @@ export const SmartOptimizationPanel: React.FC = () => {
     mlError,
     mlHealth,
     mlPlan,
+    mlOrderPredictions,
     mlCompare,
     mlSessionId,
     mlFeedback,
@@ -111,6 +112,7 @@ export const SmartOptimizationPanel: React.FC = () => {
   const [simPlaying3x, setSimPlaying3x] = useState(true);
   const [simTick, setSimTick] = useState(0); // 0..20 steps
   const [simRoadPolyline, setSimRoadPolyline] = useState<Array<{ latitude: number; longitude: number }>>([]);
+  const mlTickInFlightRef = useRef(false);
 
   // Manual Trip Plan Editor (bottom section)
   const [editingVehicleId, setEditingVehicleId] = useState<string | null>(null);
@@ -131,13 +133,19 @@ export const SmartOptimizationPanel: React.FC = () => {
     }
   }, [pendingOrders, selectedPendingId]);
 
-  // Ping ML server quietly on initial Optimize open if idle
+  // Sync real ML predictions cleanly whenever Optimize opens or unpredicted pending orders exist
   useEffect(() => {
     if (mlStatus === 'idle') {
       checkMlHealth().catch(() => {});
+    } else if (
+      mlStatus === 'connected' &&
+      !mlLoading &&
+      pendingOrders.some((o) => !mlOrderPredictions[o.id])
+    ) {
+      syncSyntheticDataToMl().catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [mlStatus, pendingOrders.length]);
 
   useEffect(() => {
     setEditingVehicleId(null);
@@ -167,20 +175,36 @@ export const SmartOptimizationPanel: React.FC = () => {
     });
   }, [activeOrder, vehicles, drivers, stations, journeys, orders, excludedOrderVehicles]);
 
-  // Check if ML backend (voltfleet/ML) proposed a vehicle for this order too
+  // Live ML Model prediction for active pending order (with offline physics fallback if ML offline)
+  const mlPred = useMemo(
+    () => (activeOrder ? mlOrderPredictions[activeOrder.id] : undefined),
+    [activeOrder, mlOrderPredictions]
+  );
+
   const mlSuggestedVehicleId = useMemo(() => {
+    if (mlPred?.assigned_vehicle_id) return mlPred.assigned_vehicle_id;
     if (!activeOrder || !mlPlan) return null;
     const matchedVp = mlPlan.vehicle_plans.find((vp) =>
       vp.assigned_jobs.some((aj) => aj.job_id === activeOrder.id)
     );
     if (!matchedVp) return null;
+    if (vehicles.some((v) => v.id === matchedVp.van_id)) return matchedVp.van_id;
     const num = matchedVp.van_id.replace(/\D/g, '');
     return `EV-1${num.padStart(2, '0')}`;
-  }, [activeOrder, mlPlan]);
+  }, [mlPred, activeOrder, mlPlan, vehicles]);
 
   const baseRec = activeAlloc?.recommendation || activeAlloc?.queuedRecommendation || null;
+  const mlPreferredVehicle = mlSuggestedVehicleId
+    ? vehicles.find((v) => v.id === mlSuggestedVehicleId) || null
+    : null;
+  const usingRealMl = Boolean(
+    mlStatus === 'connected' &&
+      mlPred &&
+      (!overrideEvId || overrideEvId === mlPred.assigned_vehicle_id)
+  );
   const targetVehicle =
     (overrideEvId ? vehicles.find((v) => v.id === overrideEvId) : null) ||
+    mlPreferredVehicle ||
     baseRec?.vehicle ||
     null;
 
@@ -215,12 +239,20 @@ export const SmartOptimizationPanel: React.FC = () => {
       : getLocationCoords(targetVehicle.location, targetVehicle.id);
     const pickCoord = getLocationCoords(activeOrder.pickupLocation);
     const dropCoord = getLocationCoords(activeOrder.dropLocation);
-    const chStationId = overrideStationId ?? baseRec?.recommendedStation?.id;
+    const chStationId =
+      overrideStationId ?? (usingRealMl ? undefined : baseRec?.recommendedStation?.id);
     const chCoord = chStationId && STATION_LATLNG[chStationId] ? STATION_LATLNG[chStationId] : null;
 
-    const fallbackPts = chCoord
-      ? [startCoord, pickCoord, chCoord, dropCoord]
-      : [startCoord, pickCoord, dropCoord];
+    const mlFallbackPoly =
+      usingRealMl && mlPred?.route_polyline?.length
+        ? mlPred.route_polyline.map(([lat, lon]) => ({ latitude: lat, longitude: lon }))
+        : null;
+    const fallbackPts =
+      mlFallbackPoly && mlFallbackPoly.length >= 2
+        ? mlFallbackPoly
+        : chCoord
+          ? [startCoord, pickCoord, chCoord, dropCoord]
+          : [startCoord, pickCoord, dropCoord];
     setSimRoadPolyline(fallbackPts);
     setSimTick(0);
 
@@ -258,13 +290,18 @@ export const SmartOptimizationPanel: React.FC = () => {
     };
   }, [activeOrder, targetVehicle, targetBusyInfo?.isBusy, targetBusyInfo?.nextFreeLocation, overrideStationId, baseRec?.recommendedStation?.id, tomtomApiKey]);
 
-  // 3x Speed Future Simulation Loop (~550ms per tick = 3x normal step speed)
+  // 3x Speed Future Simulation Loop (~550ms per tick = 3x visual playback; non-overlapping ML ticks)
   useEffect(() => {
     if (!simPlaying3x || !activeOrder || !targetVehicle) return;
+    let tickCounter = 0;
     const id = setInterval(() => {
+      tickCounter += 1;
       setSimTick((prev) => (prev >= 20 ? 0 : prev + 1));
-      if (mlSessionId) {
-        stepMlLiveSession(6.0);
+      if (mlSessionId && tickCounter % 4 === 0 && !mlTickInFlightRef.current) {
+        mlTickInFlightRef.current = true;
+        stepMlLiveSession(6.0).finally(() => {
+          mlTickInFlightRef.current = false;
+        });
       }
     }, 550);
     return () => clearInterval(id);
@@ -290,17 +327,27 @@ export const SmartOptimizationPanel: React.FC = () => {
     return `Arrived at ${activeOrder.dropLocation} • Delivery complete`;
   }, [activeOrder, targetVehicle, targetBusyInfo, simProgress, targetEta, liveTraffic.congestionLevel]);
 
+  const displayDropPct = usingRealMl && mlPred ? mlPred.predicted_drop_pct : (targetEta?.batteryDropPct ?? 12);
+  const displayArrivalPct = usingRealMl && mlPred ? mlPred.expected_arrival_soc_pct : (targetEta?.expectedArrivalBatteryPct ?? 75);
+  const displayDurationMin = usingRealMl && mlPred ? mlPred.predicted_duration_min : (targetEta?.totalDeliveryTimeMin ?? 30);
+  const displayBusyWaitMin = usingRealMl && mlPred && mlPred.queued_after_first_delivery
+    ? Math.round(mlPred.busy_wait_min)
+    : (targetBusyInfo?.isBusy ? targetBusyInfo.firstDeliveryMin : 0);
+  const displayIsBusy = usingRealMl && mlPred
+    ? mlPred.queued_after_first_delivery
+    : Boolean(targetBusyInfo?.isBusy);
+
   const simLiveBatteryPct = useMemo(() => {
-    if (!targetVehicle || !targetEta) return 85;
-    const startSoc = targetVehicle.currentBatteryPct;
-    return Math.max(5, Math.round(startSoc - targetEta.batteryDropPct * simProgress));
-  }, [targetVehicle, targetEta, simProgress]);
+    if (!targetVehicle) return 85;
+    const startSoc = usingRealMl && mlPred ? mlPred.start_soc_pct : targetVehicle.currentBatteryPct;
+    return Math.max(5, Math.round(startSoc - displayDropPct * simProgress));
+  }, [targetVehicle, usingRealMl, mlPred, displayDropPct, simProgress]);
 
   const simBaseTime = useMemo(() => new Date(), []);
   const simLiveClock = useMemo(() => {
-    const offset = (targetBusyInfo?.isBusy ? targetBusyInfo.firstDeliveryMin : 0) + Math.round((targetEta?.totalDeliveryTimeMin ?? 30) * simProgress);
+    const offset = displayBusyWaitMin + Math.round(displayDurationMin * simProgress);
     return addMinutesClock(simBaseTime, offset);
-  }, [simBaseTime, targetBusyInfo, targetEta, simProgress]);
+  }, [simBaseTime, displayBusyWaitMin, displayDurationMin, simProgress]);
 
   const visiblePlans =
     focusedVehicleId === 'ALL'
@@ -394,11 +441,13 @@ export const SmartOptimizationPanel: React.FC = () => {
           </TouchableOpacity>
         </View>
 
-        {mlError && (
-          <Text style={s.errTxt} numberOfLines={2}>
-            ML server offline ({mlError}) — local AI allocation &amp; 3x simulation active.
-          </Text>
-        )}
+        <Text style={[s.sub, { color: mlStatus === 'connected' ? C.primaryDark : C.amber, marginTop: 6, lineHeight: 15 }]}>
+          {mlStatus === 'connected'
+            ? usingRealMl && mlPred
+              ? `Live Predictions Active: ${mlPred.policy_used === 'ppo' ? 'Central MaskablePPO Neural Policy' : 'Smart Horizon ML Simulator'} (${mlPlan?.plan_id || ''})`
+              : 'Connected to voltfleet/ML server. Press Run ML if new orders were added offline.'
+            : `Offline Fallback Mode (${mlError || 'ML server not started'}) — start uvicorn voltfleet.api.main:app --port 8000 for live ML predictions.`}
+        </Text>
 
         <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
           <TouchableOpacity
@@ -507,36 +556,58 @@ export const SmartOptimizationPanel: React.FC = () => {
                   ]}
                 >
                   <View style={s.rowBetween}>
-                    <Text style={[s.boldTxt, { color: targetBusyInfo?.isBusy ? C.amber : C.primaryDark }]}>
+                    <Text style={[s.boldTxt, { color: displayIsBusy ? C.amber : C.primaryDark }]}>
                       {overrideEvId
                         ? `Manager Selected EV: ${targetVehicle.id}`
-                        : mlSuggestedVehicleId === targetVehicle.id
-                          ? `ML + AI Picked: ${targetVehicle.id}`
-                          : `AI Recommended EV: ${targetVehicle.id}`}
+                        : usingRealMl && mlPred
+                          ? `${mlPred.policy_used === 'ppo' ? 'ML PPO Model Picked' : 'ML API Picked'}: ${targetVehicle.id}`
+                          : `Fallback Rule Picked: ${targetVehicle.id}`}
                     </Text>
-                    <StatusBadge status={targetBusyInfo?.isBusy ? 'Busy' : 'Available'} />
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                      <View
+                        style={{
+                          backgroundColor: usingRealMl ? (mlPred?.policy_used === 'ppo' ? '#DCFCE7' : '#DBEAFE') : '#FEF3C7',
+                          paddingHorizontal: 7,
+                          paddingVertical: 2,
+                          borderRadius: 99,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 9,
+                            fontWeight: '800',
+                            color: usingRealMl ? (mlPred?.policy_used === 'ppo' ? '#166534' : '#1E40AF') : '#92400E',
+                          }}
+                        >
+                          {usingRealMl ? (mlPred?.policy_used === 'ppo' ? 'LIVE PPO' : 'LIVE ML API') : 'OFFLINE FALLBACK'}
+                        </Text>
+                      </View>
+                      <StatusBadge status={displayIsBusy ? 'Busy' : 'Available'} />
+                    </View>
                   </View>
 
-                  {targetBusyInfo?.isBusy ? (
+                  {displayIsBusy ? (
                     <Text style={[s.sub, { color: '#92400E', marginTop: 4, lineHeight: 16, fontWeight: '700' }]}>
-                      ⏳ Cannot run concurrently! {targetVehicle.id} is busy with {targetBusyInfo.reasonLabel}. It can start ONLY AFTER 1st delivery completes (~{targetBusyInfo.firstDeliveryMin} min, around {targetBusyInfo.availableAfterClock}). New delivery takes ~{targetEta?.totalDeliveryTimeMin} min (Total: {targetBusyInfo.firstDeliveryMin + (targetEta?.totalDeliveryTimeMin ?? 25)} min).
+                      ⏳ Cannot run concurrently! {targetVehicle.id} is busy with {(usingRealMl && mlPred?.busy_reason) || targetBusyInfo?.reasonLabel}. It can start ONLY AFTER 1st delivery completes (~{displayBusyWaitMin} min{targetBusyInfo?.availableAfterClock ? `, around ${targetBusyInfo.availableAfterClock}` : ''}). New delivery takes ~{displayDurationMin} min (Total: {displayBusyWaitMin + displayDurationMin} min).
                     </Text>
                   ) : (
                     <Text style={[s.sub, { color: C.primaryDark, marginTop: 4 }]}>
-                      {targetVehicle.model} • Free now at {targetVehicle.location} ({baseRec?.deadheadKm ?? 1.5} km to pickup)
+                      {targetVehicle.model} • {targetVehicle.location} ({usingRealMl && mlPred ? `${mlPred.distance_km} km road route, ${mlPred.estimated_energy_kwh} kWh est.` : `${baseRec?.deadheadKm ?? 1.5} km to pickup`})
                     </Text>
                   )}
 
-                  {/* Battery Drop & ETA Stats */}
+                  {/* Battery Drop & ETA Stats (Driven by Real ML Model when connected) */}
                   <View style={s.batTriple}>
                     <View style={s.batTripleCell}>
                       <Text style={s.sub}>Start EV</Text>
-                      <Text style={s.boldTxt}>{targetVehicle.currentBatteryPct}%</Text>
+                      <Text style={s.boldTxt}>
+                        {usingRealMl && mlPred ? `${Math.round(mlPred.start_soc_pct)}%` : `${targetVehicle.currentBatteryPct}%`}
+                      </Text>
                     </View>
                     <View style={s.batTripleCell}>
                       <Text style={s.sub}>Bat. Drop</Text>
                       <Text style={[s.boldTxt, { color: C.rose }]}>
-                        -{targetEta?.batteryDropPct ?? 12}%
+                        -{displayDropPct}%
                       </Text>
                     </View>
                     <View style={s.batTripleCell}>
@@ -544,16 +615,16 @@ export const SmartOptimizationPanel: React.FC = () => {
                       <Text
                         style={[
                           s.boldTxt,
-                          { color: batteryColor(targetEta?.expectedArrivalBatteryPct ?? 75) },
+                          { color: batteryColor(displayArrivalPct) },
                         ]}
                       >
-                        {targetEta?.expectedArrivalBatteryPct ?? 75}%
+                        {displayArrivalPct}%
                       </Text>
                     </View>
                     <View style={s.batTripleCell}>
                       <Text style={s.sub}>Est. Time</Text>
                       <Text style={[s.boldTxt, { color: C.indigo }]}>
-                        {targetEta?.totalDeliveryTimeMin ?? 30}m
+                        {displayDurationMin}m
                       </Text>
                     </View>
                   </View>
@@ -599,7 +670,7 @@ export const SmartOptimizationPanel: React.FC = () => {
                           kind: 'dest',
                         },
                       ]}
-                      etaLabel={`${targetEta?.totalDeliveryTimeMin ?? 30}m`}
+                      etaLabel={`${displayDurationMin}m`}
                     />
                   </View>
 
@@ -636,15 +707,25 @@ export const SmartOptimizationPanel: React.FC = () => {
                 {/* COMPLETE REASON EXPLANATION ("Why AI Allotted This EV") */}
                 <View style={s.reasonCard}>
                   <Text style={[s.boldTxt, { color: C.indigo, marginBottom: 4 }]}>
-                    Why AI Allotted {targetVehicle.id} for {activeOrder.id}:
+                    {usingRealMl ? `Why ML Model Allotted ${targetVehicle.id} for ${activeOrder.id}:` : `Why AI Allotted ${targetVehicle.id} for ${activeOrder.id}:`}
                   </Text>
-                  {(baseRec?.reasonsList || []).map((line, i) => (
+                  {(usingRealMl && mlPred?.reasons_list?.length ? mlPred.reasons_list : (baseRec?.reasonsList || [])).map((line, i) => (
                     <Text key={`rsn-${i}`} style={s.reasonLine}>
                       • {line}
                     </Text>
                   ))}
-                  {targetEta && (
+                  {usingRealMl && mlPred?.recommended_charger_name && (
+                    <Text style={s.reasonLine}>
+                      • Charging Stop: {mlPred.recommended_charger_name} (+{mlPred.charging_kwh ?? 0} kWh, ₹{Math.round(mlPred.charging_cost_inr ?? 0)})
+                    </Text>
+                  )}
+                  {targetEta && !usingRealMl && (
                     <Text style={s.reasonLine}>• Route ETA &amp; Traffic: {targetEta.summaryText}</Text>
+                  )}
+                  {usingRealMl && mlPred && (
+                    <Text style={s.reasonLine}>
+                      • ML Duration &amp; Speed: ~{mlPred.predicted_duration_min}m ({liveTraffic.congestionLevel} Nagpur traffic, +{liveTraffic.trafficDelayMin}m delay)
+                    </Text>
                   )}
                 </View>
 
@@ -711,9 +792,9 @@ export const SmartOptimizationPanel: React.FC = () => {
                         orderId: activeOrder.id,
                         vehicleId: targetVehicle.id,
                         driverId: baseRec?.driver.id,
-                        stationId: overrideStationId ?? baseRec?.recommendedStation?.id,
-                        queuedAfterFirstDelivery: Boolean(targetBusyInfo?.isBusy),
-                        firstDeliveryMin: targetBusyInfo?.firstDeliveryMin ?? 0,
+                        stationId: overrideStationId ?? (usingRealMl ? undefined : baseRec?.recommendedStation?.id),
+                        queuedAfterFirstDelivery: displayIsBusy,
+                        firstDeliveryMin: displayBusyWaitMin,
                       });
                       setOverrideEvId(null);
                       setShowOrderEditor(false);
@@ -895,7 +976,11 @@ export const SmartOptimizationPanel: React.FC = () => {
               <View style={s.batTripleCell}>
                 <Text style={s.sub}>Est. Time</Text>
                 <Text style={[s.boldTxt, { color: C.indigo }]}>
-                  {planEta ? `${planEta.totalDeliveryTimeMin}m` : `${activePlan.estimatedDurationMin}m`}
+                  {mlStatus === 'connected' && mlPlan?.vehicle_plans.some((vp) => vp.van_id === activePlan.vehicleId && vp.assigned_jobs.length > 0)
+                    ? `${activePlan.estimatedDurationMin}m`
+                    : planEta
+                      ? `${planEta.totalDeliveryTimeMin}m`
+                      : `${activePlan.estimatedDurationMin}m`}
                 </Text>
               </View>
             </View>

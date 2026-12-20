@@ -52,6 +52,7 @@ import {
   buildCompleteTripPlans,
   computeNagpurDistanceKm,
   getLocationCoords,
+  getVehicleBusyInfo,
   LocationAllocationOutcome,
   recalculateEditedTripPlan,
   VehicleTripPlan,
@@ -145,7 +146,38 @@ import {
   MlLiveState,
   MlDriverLiveView,
   MlFeedbackSummary,
+  MlFleetPredictPayload,
+  MlOrderPrediction,
 } from '../services/mlApi';
+
+function parseClockToSimMin(hhmm?: string, fallback = 60): number {
+  if (!hhmm) return fallback;
+  const m = hhmm.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return fallback;
+  const mins = Number(m[1]) * 60 + Number(m[2]);
+  return Math.max(0, Math.min(900, mins - 360));
+}
+
+function resolveStationIdFromMlCharger(
+  stations: ChargingStation[],
+  chargerId?: string | null,
+  chargerName?: string | null
+): string | undefined {
+  if (!chargerId && !chargerName) return undefined;
+  if (chargerName) {
+    const lower = chargerName.toLowerCase();
+    const byName = stations.find(
+      (s) =>
+        s.name.toLowerCase().includes(lower) ||
+        s.location.toLowerCase().includes(lower) ||
+        lower.includes(s.name.split(' ')[0].toLowerCase())
+    );
+    if (byName) return byName.id;
+  }
+  const num = Number(String(chargerId || '').replace(/\D/g, ''));
+  if (num >= 1 && stations[num - 1]) return stations[num - 1].id;
+  return stations[0]?.id;
+}
 
 export function toMlVanId(appVehicleId?: string): string {
   if (!appVehicleId) return 'V01';
@@ -241,6 +273,7 @@ interface AppContextValue {
   mlHealth: MlHealthResponse | null;
   mlScenarioId: string | null;
   mlPlan: MlPlanResponse | null;
+  mlOrderPredictions: Record<string, MlOrderPrediction>;
   mlCompare: MlCompareResponse | null;
   mlSessionId: string | null;
   mlSessionPolicy: string | null;
@@ -365,6 +398,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [mlHealth, setMlHealth] = useState<MlHealthResponse | null>(null);
   const [mlScenarioId, setMlScenarioId] = useState<string | null>(null);
   const [mlPlan, setMlPlan] = useState<MlPlanResponse | null>(null);
+  const [mlOrderPredictions, setMlOrderPredictions] = useState<Record<string, MlOrderPrediction>>({});
   const [mlCompare, setMlCompare] = useState<MlCompareResponse | null>(null);
   const [mlSessionId, setMlSessionId] = useState<string | null>(null);
   const [mlSessionPolicy, setMlSessionPolicy] = useState<string | null>(null);
@@ -815,6 +849,176 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   }, [offlineQueue, processTelemetryEvent, addToast]);
 
+  const buildMlFleetPayload = useCallback(
+    (overrides?: {
+      vehiclesOverride?: Vehicle[];
+      ordersOverride?: PDVRPOrder[];
+      journeysOverride?: Journey[];
+      excludedOverride?: Record<string, string[]>;
+      seed?: number;
+    }): MlFleetPredictPayload => {
+      const activeVehicles = overrides?.vehiclesOverride || vehicles;
+      const activeOrders = overrides?.ordersOverride || orders;
+      const activeJourneys = overrides?.journeysOverride || journeys;
+      const activeExcluded = overrides?.excludedOverride || excludedOrderVehicles;
+
+      const pendingList = activeOrders.filter((o) => o.status === 'Pending');
+      const targetOrders =
+        pendingList.length > 0
+          ? pendingList
+          : activeOrders.filter((o) => o.status !== 'Completed').slice(0, 12);
+
+      const useBusySchedule = pendingList.length > 0;
+      const trafficScale = Number(
+        Math.max(0.8, Math.min(2.5, 28 / Math.max(10, liveTraffic.currentSpeedKmh || 24))).toFixed(2)
+      );
+
+      return {
+        vehicles: activeVehicles.map((v) => {
+          const curCoord = getLocationCoords(v.location, v.id);
+          const bInfo = getVehicleBusyInfo(v, activeJourneys, activeOrders);
+          const nextCoord = getLocationCoords(bInfo.nextFreeLocation || v.location, v.id);
+          return {
+            id: v.id,
+            battery_kwh: v.batteryCapacityKwh,
+            battery_health_pct: v.batteryHealthPct,
+            current_soc_pct: v.currentBatteryPct,
+            efficiency_kwh_per_km: v.efficiencyKwhPerKm,
+            max_payload_kg: v.maxPayloadKg ?? 1000,
+            max_charging_power_kw: v.maxChargingPowerKw,
+            status: v.status,
+            lat: curCoord.latitude,
+            lon: curCoord.longitude,
+            is_busy: useBusySchedule ? bInfo.isBusy : false,
+            available_after_min: useBusySchedule ? bInfo.firstDeliveryMin : 0,
+            next_free_lat: nextCoord.latitude,
+            next_free_lon: nextCoord.longitude,
+            busy_reason: bInfo.reasonLabel,
+          };
+        }),
+        orders: (targetOrders.length > 0 ? targetOrders : activeOrders.slice(0, 6)).map((o) => {
+          const pCoord = getLocationCoords(o.pickupLocation);
+          const dCoord = getLocationCoords(o.dropLocation);
+          const wStart = o.status === 'Pending' ? 0 : parseClockToSimMin(o.windowStart, 0);
+          const rawSpan = Math.max(180, parseClockToSimMin(o.windowEnd, 360) - parseClockToSimMin(o.windowStart, 0));
+          return {
+            id: o.id,
+            pickup_lat: pCoord.latitude,
+            pickup_lon: pCoord.longitude,
+            drop_lat: dCoord.latitude,
+            drop_lon: dCoord.longitude,
+            weight_kg: Math.max(5, o.weightKg),
+            priority: o.priority === 'Critical' || o.priority === 'High' ? 'urgent' : 'normal',
+            divisible: o.weightKg > 500,
+            window_start_min: wStart,
+            window_end_min: Math.min(900, wStart + rawSpan),
+            status: o.status,
+          };
+        }),
+        excluded_vehicles_by_order: activeExcluded,
+        traffic_scale: trafficScale,
+        seed: overrides?.seed ?? 42,
+      };
+    },
+    [vehicles, orders, journeys, excludedOrderVehicles, liveTraffic.currentSpeedKmh]
+  );
+
+  const runMlPredictSync = useCallback(
+    async (options?: {
+      urlOverride?: string;
+      vehiclesOverride?: Vehicle[];
+      ordersOverride?: PDVRPOrder[];
+      journeysOverride?: Journey[];
+      excludedOverride?: Record<string, string[]>;
+      seed?: number;
+      silent?: boolean;
+    }): Promise<boolean> => {
+      const targetUrl = (options?.urlOverride || mlServerUrl).trim();
+      setMlLoading(true);
+      setMlError(null);
+      try {
+        const h = await mlApi.fetchHealth(targetUrl);
+        setMlHealth(h);
+        setMlStatus('connected');
+
+        const payload = buildMlFleetPayload({
+          vehiclesOverride: options?.vehiclesOverride,
+          ordersOverride: options?.ordersOverride,
+          journeysOverride: options?.journeysOverride,
+          excludedOverride: options?.excludedOverride,
+          seed: options?.seed,
+        });
+
+        const resp = await mlApi.predictFleetPlan(targetUrl, payload, true);
+        setMlScenarioId(resp.scenario_id);
+        setMlPlan(resp);
+        setMlOrderPredictions(resp.order_predictions || {});
+
+        // Sync real ML energy/distance/SoC predictions into Confirmed Vehicle Trip Plans (preserving manual edits)
+        if (resp.vehicle_plans?.length) {
+          setTripPlans((prev) =>
+            prev.map((tp) => {
+              if (tp.editedManually) return tp;
+              const vp = resp.vehicle_plans.find((x) => x.van_id === tp.vehicleId);
+              if (!vp || vp.assigned_jobs.length === 0) return tp;
+              const startStep = vp.steps?.[0]?.start_min ?? 0;
+              const endStep = vp.steps?.[vp.steps.length - 1]?.end_min;
+              const totalDur =
+                endStep !== undefined && endStep !== null
+                  ? Math.max(10, Math.round(endStep - startStep))
+                  : Math.max(10, Math.round((vp.total_distance_km / 24) * 60));
+              return {
+                ...tp,
+                totalDistanceKm: vp.total_distance_km > 0 ? Number(vp.total_distance_km.toFixed(1)) : tp.totalDistanceKm,
+                estimatedDurationMin: totalDur,
+                estimatedCostInr: Math.round(vp.total_cost_inr || tp.estimatedCostInr),
+                expectedArrivalBatteryPct: Math.round(vp.end_soc_pct),
+                expectedBatteryDropPct: Math.max(0, Math.round(vp.start_soc_pct - vp.end_soc_pct)),
+              };
+            })
+          );
+        }
+
+        try {
+          const compared = await mlApi.comparePolicies(targetUrl, {
+            scenario_id: resp.scenario_id,
+            seed: options?.seed ?? 42,
+          });
+          setMlCompare(compared);
+        } catch {
+          // Compare table is optional if quick predict succeeds
+        }
+
+        try {
+          const fb = await mlApi.getFeedback(targetUrl);
+          setMlFeedback(fb);
+        } catch {
+          // Feedback summary optional
+        }
+
+        if (!options?.silent) {
+          addToast(
+            h.model_loaded ? 'PPO ML Predictions Ready' : 'ML Server Predictions Ready',
+            `${Object.keys(resp.order_predictions || {}).length} orders scheduled (${h.model_loaded ? 'Central MaskablePPO' : 'Smart Horizon Optimizer'}).`,
+            'success'
+          );
+        }
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'ML prediction sync failed';
+        setMlStatus('offline');
+        setMlError(msg);
+        if (!options?.silent) {
+          addToast('ML Server Unreachable', 'Check uvicorn on port 8000; using offline fallback.', 'warning');
+        }
+        return false;
+      } finally {
+        setMlLoading(false);
+      }
+    },
+    [mlServerUrl, buildMlFleetPayload, addToast]
+  );
+
   const checkMlHealth = useCallback(
     async (overrideUrl?: string): Promise<MlHealthResponse | null> => {
       const targetUrl = (overrideUrl || mlServerUrl).trim();
@@ -824,12 +1028,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const h = await mlApi.fetchHealth(targetUrl);
         setMlHealth(h);
         setMlStatus('connected');
-        try {
-          const fb = await mlApi.getFeedback(targetUrl);
-          setMlFeedback(fb);
-        } catch {
-          // Feedback summary is optional on initial ping
-        }
+        runMlPredictSync({ urlOverride: targetUrl, silent: true }).catch(() => {});
         return h;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to reach ML server';
@@ -839,55 +1038,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return null;
       }
     },
-    [mlServerUrl]
+    [mlServerUrl, runMlPredictSync]
   );
+
+  useEffect(() => {
+    checkMlHealth().catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const syncSyntheticDataToMl = useCallback(
     async (seed = 42): Promise<boolean> => {
-      setMlLoading(true);
-      setMlError(null);
-      try {
-        const h = await mlApi.fetchHealth(mlServerUrl);
-        setMlHealth(h);
-        setMlStatus('connected');
-
-        const numVans = Math.min(12, Math.max(3, vehicles.length));
-        const imported = await mlApi.importOrdersCsv(mlServerUrl, orders, numVans, seed);
-        setMlScenarioId(imported.scenario_id);
-
-        const plan = await mlApi.proposePlan(
-          mlServerUrl,
-          { scenario_id: imported.scenario_id, seed },
-          true
-        );
-        setMlPlan(plan);
-
-        const compared = await mlApi.comparePolicies(mlServerUrl, {
-          scenario_id: imported.scenario_id,
-          seed,
-        });
-        setMlCompare(compared);
-
-        const fb = await mlApi.getFeedback(mlServerUrl);
-        setMlFeedback(fb);
-
-        addToast(
-          'ML Engine Synced',
-          `${imported.num_jobs} synthetic orders scheduled (${h.model_loaded ? 'Central PPO' : 'RollingHorizon Fallback'}).`,
-          'success'
-        );
-        return true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'ML sync failed';
-        setMlStatus('offline');
-        setMlError(msg);
-        addToast('ML Server Offline', 'Using local deterministic engine fallback.', 'warning');
-        return false;
-      } finally {
-        setMlLoading(false);
-      }
+      return runMlPredictSync({ seed, silent: false });
     },
-    [mlServerUrl, vehicles.length, orders, addToast]
+    [runMlPredictSync]
   );
 
   const modifyMlAssignment = useCallback(
@@ -940,9 +1103,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setMlStatus('connected');
         }
         const chosenPolicy = policy || (h.model_loaded ? 'ppo' : 'rolling_horizon');
-        const numVans = Math.min(12, Math.max(3, vehicles.length));
-        const numJobs = Math.max(10, Math.min(40, orders.length));
+        const numVans = Math.min(15, Math.max(3, vehicles.length));
+        const numJobs = Math.max(1, Math.min(40, orders.length));
         const created = await mlApi.createSession(mlServerUrl, {
+          scenario_id: mlScenarioId || undefined,
           seed,
           num_vans: numVans,
           num_jobs: numJobs,
@@ -964,7 +1128,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setMlLoading(false);
       }
     },
-    [mlHealth, mlServerUrl, vehicles.length, orders.length, addToast]
+    [mlHealth, mlScenarioId, mlServerUrl, vehicles.length, orders.length, addToast]
   );
 
   const stepMlLiveSession = useCallback(
@@ -1045,13 +1209,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (appVehicleId?: string): Promise<MlDriverLiveView | null> => {
       if (!mlSessionId) return null;
       try {
-        const vid = toMlVanId(appVehicleId);
+        const hasExactId = Boolean(appVehicleId && mlLiveState?.vehicles?.some((v) => v.id === appVehicleId));
+        const vid = hasExactId && appVehicleId ? appVehicleId : toMlVanId(appVehicleId);
         return await mlApi.getDriverLiveView(mlServerUrl, mlSessionId, vid);
       } catch {
         return null;
       }
     },
-    [mlSessionId, mlServerUrl]
+    [mlSessionId, mlLiveState, mlServerUrl]
   );
 
   const stopMlLiveSession = useCallback(() => {
@@ -1077,14 +1242,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
 
       if (mlPlan) {
-        const mlVan = toMlVanId(vehicleId);
+        const usesLegacyVans = mlPlan.vehicle_plans.some((vp) => /^V\d+$/.test(vp.van_id));
+        const mlVan = usesLegacyVans ? toMlVanId(vehicleId) : vehicleId;
         const seqSteps = recalculated.stops
           .filter((st) => st.orderId || st.stationId)
           .map((st) => ({
             kind: st.kind === 'charge' ? 'charger' : 'job',
-            target_id: st.kind === 'charge' ? (st.stationId || 'C1').replace('CS-0', 'C') : String(st.orderId),
+            target_id: st.kind === 'charge' ? (st.stationId || 'C1').replace(/^CS-0?/i, 'C') : String(st.orderId),
           }));
-        if (seqSteps.length > 0) {
+        if (seqSteps.length > 0 && mlPlan.status !== 'DISPATCHED' && mlPlan.status !== 'COMPLETED') {
           try {
             const updatedMl = await mlApi.modifyPlan(mlServerUrl, mlPlan.plan_id, {}, true, {
               [mlVan]: seqSteps,
@@ -1213,20 +1379,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setDeliveries((prev) => [newDelivery, ...prev]);
       addToast('Order Added to Optimize', `${id} queued in Optimize for AI allocation & 3x simulation.`, 'success');
 
-      // Feed manager's newly created order straight to voltfleet/ML when server is active
-      if (mlStatus === 'connected') {
-        mlApi
-          .importOrdersCsv(mlServerUrl, nextOrders, Math.min(12, Math.max(3, vehicles.length)), 42)
-          .then((imp) => {
-            setMlScenarioId(imp.scenario_id);
-            return mlApi.proposePlan(mlServerUrl, { scenario_id: imp.scenario_id, seed: 42 }, true);
-          })
-          .then((plan) => setMlPlan(plan))
-          .catch(() => {});
-      }
+      // Feed manager's newly created order straight to voltfleet/ML and store real predictions
+      runMlPredictSync({ ordersOverride: nextOrders, silent: true }).catch(() => {});
       return id;
     },
-    [orders, deliveries.length, vehicles.length, mlStatus, mlServerUrl, addToast]
+    [orders, deliveries.length, addToast, runMlPredictSync]
   );
 
   const acceptOrderAllocation = useCallback(
@@ -1242,6 +1399,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const veh = vehicles.find((v) => v.id === params.vehicleId);
       if (!ord || !veh) return;
 
+      const mlPred = mlOrderPredictions[ord.id];
+      const useMlNumbers = Boolean(mlPred && mlPred.assigned_vehicle_id === veh.id);
+      const mlMatchedStationId = useMlNumbers
+        ? resolveStationIdFromMlCharger(stations, mlPred?.recommended_charger_id, mlPred?.recommended_charger_name)
+        : undefined;
+
       const alloc = allocateVehicleByLocation({
         vehicles: [veh],
         drivers,
@@ -1256,8 +1419,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       const rec = alloc.recommendation || alloc.queuedRecommendation;
       const driverId = params.driverId || rec?.driver.id || veh.assignedDriverId || drivers[0]?.id || 'DRV-001';
-      const isQueued = params.queuedAfterFirstDelivery ?? Boolean(rec?.queuedAfterFirstDelivery);
-      const waitMin = params.firstDeliveryMin ?? rec?.firstDeliveryEstimatedMin ?? 0;
+      const isQueued = useMlNumbers
+        ? Boolean(params.queuedAfterFirstDelivery ?? mlPred.queued_after_first_delivery)
+        : (params.queuedAfterFirstDelivery ?? Boolean(rec?.queuedAfterFirstDelivery));
+      const waitMin = useMlNumbers
+        ? (params.firstDeliveryMin ?? Math.round(mlPred.busy_wait_min || 0))
+        : (params.firstDeliveryMin ?? rec?.firstDeliveryEstimatedMin ?? 0);
 
       const nextOrders = orders.map((o) =>
         o.id === ord.id ? { ...o, status: 'Assigned' as const, assignedVehicleId: veh.id } : o
@@ -1279,7 +1446,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         )
       );
 
-      addJourney({
+      const newJourney: Journey = {
+        id: `JRN-${500 + journeys.length + 1}`,
         driverId,
         vehicleId: veh.id,
         origin: ord.pickupLocation,
@@ -1287,70 +1455,108 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         scheduledDeparture: isQueued
           ? `After 1st trip (${rec?.availableAfterClock || `+${waitMin}m`})`
           : '2026-12-20 Immediate',
-        expectedArrival: rec?.availableAfterClock || '2026-12-20 12:30',
-        distanceKm: rec?.totalDistanceKm || ord.distanceKm,
-        initialBatteryPct: veh.currentBatteryPct,
-        expectedEnergyKwh: rec?.estimatedEnergyKwh || Number((ord.distanceKm * veh.efficiencyKwhPerKm).toFixed(1)),
-        expectedArrivalBatteryPct: rec?.expectedArrivalBatteryPct ?? Math.max(15, veh.currentBatteryPct - 18),
+        expectedArrival: useMlNumbers && mlPred.completed_clock
+          ? mlPred.completed_clock
+          : (rec?.availableAfterClock || '2026-12-20 12:30'),
+        distanceKm: useMlNumbers ? mlPred.distance_km : (rec?.totalDistanceKm || ord.distanceKm),
+        initialBatteryPct: useMlNumbers ? mlPred.start_soc_pct : veh.currentBatteryPct,
+        expectedEnergyKwh: useMlNumbers
+          ? mlPred.estimated_energy_kwh
+          : (rec?.estimatedEnergyKwh || Number((ord.distanceKm * veh.efficiencyKwhPerKm).toFixed(1))),
+        expectedArrivalBatteryPct: useMlNumbers
+          ? mlPred.expected_arrival_soc_pct
+          : (rec?.expectedArrivalBatteryPct ?? Math.max(15, veh.currentBatteryPct - 18)),
         status: 'Scheduled',
-        estimatedDurationMin: rec?.estimatedDurationMin || Math.max(15, Math.round((ord.distanceKm / 24) * 60)),
-        recommendedStationId: params.stationId ?? rec?.recommendedStation?.id,
+        estimatedDurationMin: useMlNumbers
+          ? mlPred.predicted_duration_min
+          : (rec?.estimatedDurationMin || Math.max(15, Math.round((ord.distanceKm / 24) * 60))),
+        recommendedStationId: params.stationId ?? mlMatchedStationId ?? rec?.recommendedStation?.id,
+      };
+      const nextJourneys = [newJourney, ...journeys];
+      addJourney({
+        driverId: newJourney.driverId,
+        vehicleId: newJourney.vehicleId,
+        origin: newJourney.origin,
+        destination: newJourney.destination,
+        scheduledDeparture: newJourney.scheduledDeparture,
+        expectedArrival: newJourney.expectedArrival,
+        distanceKm: newJourney.distanceKm,
+        initialBatteryPct: newJourney.initialBatteryPct,
+        expectedEnergyKwh: newJourney.expectedEnergyKwh,
+        expectedArrivalBatteryPct: newJourney.expectedArrivalBatteryPct,
+        status: 'Scheduled',
+        estimatedDurationMin: newJourney.estimatedDurationMin,
+        recommendedStationId: newJourney.recommendedStationId,
       });
 
+      const nextVehicles = !isQueued
+        ? vehicles.map((v) => (v.id === veh.id ? { ...v, status: 'On Journey' as const } : v))
+        : vehicles;
       if (!isQueued) {
-        setVehicles((prev) => prev.map((v) => (v.id === veh.id ? { ...v, status: 'On Journey' } : v)));
+        setVehicles(nextVehicles);
       }
-      setTripPlans(buildCompleteTripPlans(vehicles, drivers, nextOrders, stations));
+      setTripPlans(buildCompleteTripPlans(nextVehicles, drivers, nextOrders, stations));
       recordOptimizationDecision(
         ord.id,
-        'Approved',
+        useMlNumbers ? 'Approved' : 'Overridden',
         isQueued
           ? `Accepted ${veh.id} for ${ord.id} (after 1st delivery +${waitMin}m)`
           : `Accepted ${veh.id} for ${ord.id}`
       );
 
-      if (mlPlan) {
+      if (mlPlan && mlPlan.status !== 'DISPATCHED' && mlPlan.status !== 'COMPLETED') {
         try {
-          const mlVan = toMlVanId(veh.id);
-          const modified = await mlApi.modifyPlan(mlServerUrl, mlPlan.plan_id, { [ord.id]: mlVan }, true);
-          const approved = await mlApi.approvePlan(mlServerUrl, modified.plan_id, modified.state_fingerprint);
-          setMlPlan(approved);
+          let activePlan = mlPlan;
+          if (!useMlNumbers) {
+            const usesLegacyVans = activePlan.vehicle_plans.some((vp) => /^V\d+$/.test(vp.van_id));
+            const targetMlId = usesLegacyVans ? toMlVanId(veh.id) : veh.id;
+            activePlan = await mlApi.modifyPlan(mlServerUrl, mlPlan.plan_id, { [ord.id]: targetMlId }, true);
+          }
+          const approved = await mlApi.approvePlan(
+            mlServerUrl,
+            activePlan.plan_id,
+            activePlan.state_fingerprint
+          );
           await mlApi.dispatchPlan(mlServerUrl, approved.plan_id);
-          const fb = await mlApi.getFeedback(mlServerUrl);
-          setMlFeedback(fb);
+          setMlPlan({ ...approved, status: 'DISPATCHED' });
         } catch {
           // Local allocation already succeeded cleanly
         }
       }
+
+      if (nextOrders.some((o) => o.status === 'Pending')) {
+        runMlPredictSync({
+          vehiclesOverride: nextVehicles,
+          ordersOverride: nextOrders,
+          journeysOverride: nextJourneys,
+          silent: true,
+        }).catch(() => {});
+      }
     },
-    [orders, vehicles, drivers, stations, journeys, addJourney, recordOptimizationDecision, mlPlan, mlServerUrl]
+    [orders, vehicles, drivers, stations, journeys, mlOrderPredictions, addJourney, recordOptimizationDecision, mlPlan, mlServerUrl, runMlPredictSync]
   );
 
   const rejectOrderAllocation = useCallback(
     async (orderId: string, rejectedVehicleId?: string) => {
+      const nextExcluded = rejectedVehicleId
+        ? {
+            ...excludedOrderVehicles,
+            [orderId]: Array.from(new Set([...(excludedOrderVehicles[orderId] || []), rejectedVehicleId])),
+          }
+        : excludedOrderVehicles;
       if (rejectedVehicleId) {
-        setExcludedOrderVehicles((prev) => ({
-          ...prev,
-          [orderId]: [...(prev[orderId] || []), rejectedVehicleId],
-        }));
+        setExcludedOrderVehicles(nextExcluded);
       }
       recordOptimizationDecision(
         orderId,
         'Overridden',
         rejectedVehicleId
-          ? `Manager rejected ${rejectedVehicleId} for ${orderId}; finding next option`
+          ? `Manager rejected ${rejectedVehicleId} for ${orderId}; re-evaluating with ML model`
           : `Manager rejected AI proposal for ${orderId}`
       );
-      if (mlPlan) {
-        try {
-          const fb = await mlApi.getFeedback(mlServerUrl);
-          setMlFeedback(fb);
-        } catch {
-          // Optional feedback refresh
-        }
-      }
+      await runMlPredictSync({ excludedOverride: nextExcluded, silent: true }).catch(() => {});
     },
-    [recordOptimizationDecision, mlPlan, mlServerUrl]
+    [excludedOrderVehicles, recordOptimizationDecision, runMlPredictSync]
   );
 
   const refreshLiveTrafficForRoute = useCallback(
@@ -1690,6 +1896,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (newJourneys.length > 0) setJourneys((prev) => [...newJourneys, ...prev]);
 
       setTripPlans(buildCompleteTripPlans(mergedVehicles, drivers, mergedOrders, stations));
+      if (!autoAllocateParcels && newOrders.length > 0) {
+        runMlPredictSync({
+          vehiclesOverride: mergedVehicles,
+          ordersOverride: mergedOrders,
+          silent: true,
+        }).catch(() => {});
+      }
 
       addToast(
         'Excel Import Complete',
@@ -1787,6 +2000,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         mlHealth,
         mlScenarioId,
         mlPlan,
+        mlOrderPredictions,
         mlCompare,
         mlSessionId,
         mlSessionPolicy,

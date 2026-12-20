@@ -99,9 +99,9 @@ export const FleetMapExperience: React.FC = () => {
   const displayStations: ChargingStation[] = useMemo(() => {
     if (!mlLiveState?.chargers?.length) return stations;
     return stations.map((st, idx) => {
-      const mc = mlLiveState.chargers.find((c) => c.id === st.id.replace('CS-0', 'C')) || mlLiveState.chargers[idx];
+      const mc = mlLiveState.chargers.find((c) => c.id === st.id.replace(/^CS-0?/i, 'C')) || mlLiveState.chargers[idx];
       if (!mc) return st;
-      const free = Math.max(0, mc.total_plugs - mc.busy_plugs);
+      const free = Math.max(0, Math.min(mc.total_plugs, mc.free_plugs ?? 0));
       const avail: ChargingStation['availability'] = !mc.operational || free === 0 ? 'Full' : free === 1 ? 'Limited' : 'Available';
       return {
         ...st,
@@ -114,7 +114,7 @@ export const FleetMapExperience: React.FC = () => {
 
   const displayVehicles: Vehicle[] = useMemo(() => {
     return vehicles.map((v, idx) => {
-      const mv = mlLookup[toMlVanId(v.id)];
+      const mv = mlLookup[v.id.toUpperCase()] || mlLookup[toMlVanId(v.id)];
       if (mv) {
         return {
           ...v,
@@ -143,7 +143,7 @@ export const FleetMapExperience: React.FC = () => {
   const coordOverrides = useMemo(() => {
     const out: Record<string, { latitude: number; longitude: number }> = {};
     vehicles.forEach((v, idx) => {
-      const mv = mlLookup[toMlVanId(v.id)];
+      const mv = mlLookup[v.id.toUpperCase()] || mlLookup[toMlVanId(v.id)];
       if (mv && mv.lat && mv.lon) {
         out[v.id] = { latitude: mv.lat, longitude: mv.lon };
         return;

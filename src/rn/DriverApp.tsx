@@ -127,7 +127,7 @@ export const DriverApp: React.FC = () => {
                 : `${current.estimatedDurationMin} min`
             }
             routeStops={(() => {
-              if (mlDriverView?.active_job) {
+              if (mlDriverView?.active_job && Array.isArray(mlDriverView.active_job.drop) && mlDriverView.active_job.drop.length >= 2) {
                 return [
                   {
                     label: mlDriverView.van_id,
@@ -136,9 +136,9 @@ export const DriverApp: React.FC = () => {
                     kind: 'origin' as const,
                   },
                   {
-                    label: mlDriverView.active_job.id,
-                    lat: mlDriverView.active_job.drop_lat,
-                    lng: mlDriverView.active_job.drop_lon,
+                    label: mlDriverView.active_job.job_id,
+                    lat: mlDriverView.active_job.drop[0],
+                    lng: mlDriverView.active_job.drop[1],
                     kind: 'dest' as const,
                   },
                 ];
@@ -170,7 +170,7 @@ export const DriverApp: React.FC = () => {
               </Text>
               <Text style={s.navHudTitle} numberOfLines={1}>
                 {mlDriverView?.active_job
-                  ? `Order ${mlDriverView.active_job.id} (${Math.round(mlDriverView.active_job.weight_kg)}kg) • ${mlDriverView.leg_remaining_km?.toFixed(1) ?? '—'} km left`
+                  ? `Order ${mlDriverView.active_job.job_id} (${Math.round(mlDriverView.active_job.weight_kg)}kg) • ${mlDriverView.leg_remaining_km?.toFixed(1) ?? '—'} km left`
                   : `${current.origin} → ${current.destination}`}
               </Text>
             </View>

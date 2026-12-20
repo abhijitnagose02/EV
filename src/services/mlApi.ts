@@ -53,6 +53,15 @@ export interface MlVehicleStep {
   kind: string;
   target_id: string;
   label: string;
+  start_min?: number;
+  start_clock?: string;
+  end_min?: number | null;
+  end_clock?: string | null;
+  status?: string;
+  kwh?: number;
+  cost_inr?: number;
+  reason?: string;
+  step_index?: number;
 }
 
 export interface MlVehicleAssignedJob {
@@ -138,9 +147,9 @@ export interface MlLiveCharger {
   lat: number;
   lon: number;
   operational: boolean;
-  busy_plugs: number;
+  free_plugs: number;
   total_plugs: number;
-  queue_len: number;
+  queue: string[];
 }
 
 export interface MlLiveJob {
@@ -184,19 +193,87 @@ export interface MlDriverLiveView {
   predicted_free_clock?: string;
   predicted_end_soc_pct?: number;
   active_job?: {
+    job_id: string;
+    status: string;
+    weight_kg: number;
+    picked_up: boolean;
+    deadline_clock?: string;
+    pickup: [number, number];
+    drop: [number, number];
+  } | null;
+  target_charger_id?: string | null;
+  route_polyline: Array<[number, number]>;
+  geo_mode?: string;
+  approximate_geography?: boolean;
+  simulated_data?: boolean;
+}
+
+export interface MlOrderPrediction {
+  order_id: string;
+  assigned_vehicle_id: string;
+  queued_after_first_delivery: boolean;
+  busy_wait_min: number;
+  busy_reason?: string;
+  start_soc_pct: number;
+  predicted_drop_pct: number;
+  expected_arrival_soc_pct: number;
+  estimated_energy_kwh: number;
+  predicted_duration_min: number;
+  total_with_wait_min: number;
+  distance_km: number;
+  deadhead_km: number;
+  completed_clock?: string | null;
+  recommended_charger_id?: string | null;
+  recommended_charger_name?: string | null;
+  charging_kwh?: number;
+  charging_cost_inr?: number;
+  ml_reason: string;
+  reasons_list: string[];
+  status: string;
+  route_polyline: Array<[number, number]>;
+  policy_used: string;
+}
+
+export interface MlFleetPredictPayload {
+  vehicles: Array<{
+    id: string;
+    battery_kwh: number;
+    battery_health_pct: number;
+    current_soc_pct: number;
+    efficiency_kwh_per_km: number;
+    max_payload_kg: number;
+    max_charging_power_kw: number;
+    status: string;
+    lat: number;
+    lon: number;
+    is_busy: boolean;
+    available_after_min: number;
+    next_free_lat?: number;
+    next_free_lon?: number;
+    busy_reason?: string;
+  }>;
+  orders: Array<{
     id: string;
     pickup_lat: number;
     pickup_lon: number;
     drop_lat: number;
     drop_lon: number;
     weight_kg: number;
-    deadline_clock?: string;
-    priority?: string;
-  } | null;
-  target_charger_id?: string | null;
-  route_polyline: Array<[number, number]>;
-  geo_mode?: string;
-  simulated_data?: boolean;
+    priority: 'normal' | 'urgent';
+    divisible?: boolean;
+    window_start_min: number;
+    window_end_min: number;
+    status: string;
+  }>;
+  excluded_vehicles_by_order?: Record<string, string[]>;
+  traffic_scale?: number;
+  seed?: number;
+}
+
+export interface MlFleetPredictResponse extends MlPlanResponse {
+  scenario_id: string;
+  model_loaded: boolean;
+  order_predictions: Record<string, MlOrderPrediction>;
 }
 
 export interface MlFeedbackSummary {
@@ -213,6 +290,11 @@ export interface MlFeedbackSummary {
  * Derive a smart default ML FastAPI server URL for Web, Android Emulator, iOS, or physical Expo Go.
  */
 export function getDefaultMlServerUrl(): string {
+  const envUrl =
+    typeof process !== 'undefined' ? process.env?.EXPO_PUBLIC_ML_API_URL?.trim() : undefined;
+  if (envUrl) {
+    return envUrl.replace(/\/+$/, '');
+  }
   if (Platform.OS === 'web') {
     return 'http://127.0.0.1:8000';
   }
@@ -380,6 +462,22 @@ export const mlApi = {
       25000
     ),
 
+  predictFleetPlan: (
+    baseUrl: string,
+    payload: MlFleetPredictPayload,
+    allowFallback = true
+  ) =>
+    requestJson<MlFleetPredictResponse>(
+      baseUrl,
+      `/fleet/predict-plan?allow_fallback=${allowFallback ? 'true' : 'false'}`,
+      {
+        method: 'POST',
+        headers: { 'X-Role': 'manager' },
+        body: JSON.stringify(payload),
+      },
+      30000
+    ),
+
   modifyPlan: (
     baseUrl: string,
     planId: string,
@@ -425,7 +523,7 @@ export const mlApi = {
 
   createSession: (
     baseUrl: string,
-    params: { seed: number; num_vans: number; num_jobs: number; policy: string; allow_fallback?: boolean }
+    params: { scenario_id?: string; seed: number; num_vans: number; num_jobs: number; policy: string; allow_fallback?: boolean }
   ) =>
     requestJson<{ session_id: string; policy: string; seed: number; t: number }>(
       baseUrl,

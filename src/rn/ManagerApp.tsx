@@ -329,7 +329,7 @@ export const ManagerApp: React.FC = () => {
                   <Text style={s.itemTitle}>Smart Trip &amp; Battery Planner</Text>
                   <Text style={s.itemSub}>
                     {mlPlan
-                      ? `${Math.round(mlPlan.preview_kpis.done_jobs)}/${Math.round(mlPlan.preview_kpis.total_jobs)} deliveries on time • ₹${Math.round(mlPlan.preview_kpis.energy_cost_inr)} electricity`
+                      ? `${mlHealth?.model_loaded ? 'PPO ML Active' : 'ML API Active'} • ${Math.round(mlPlan.preview_kpis.done_jobs)}/${Math.round(mlPlan.preview_kpis.total_jobs)} orders • ₹${Math.round(mlPlan.preview_kpis.energy_cost_inr)} elec.`
                       : mlLiveState
                         ? `Live Map ${mlLiveState.clock_str} • ${Math.round(mlLiveState.kpis.done_jobs)}/${Math.round(mlLiveState.kpis.total_jobs)} delivered`
                         : `${availableEvs} vehicles ready for Nagpur location dispatch`}
@@ -381,6 +381,7 @@ export const ManagerApp: React.FC = () => {
               </TouchableOpacity>
             </View>
             {(focusedVehicle ? [focusedVehicle] : vehicles.slice(0, 4)).map((v) => {
+              const mlVp = mlPlan?.vehicle_plans.find((vp) => vp.van_id === v.id);
               const samplePred = predictTripBatteryDrop({ vehicle: v, distanceKm: 18, payloadKg: 280 });
               return (
                 <TouchableOpacity
@@ -400,8 +401,21 @@ export const ManagerApp: React.FC = () => {
                     <BatteryBar percentage={v.currentBatteryPct} />
                   </View>
                   <View style={s.dividerRow}>
-                    <Text style={s.metaTxt}>Next 18km trip drop: <Text style={{ color: C.rose, fontWeight: '700' }}>-{samplePred.batteryDropPct}%</Text></Text>
-                    <Text style={s.metaTxt}>Est. Arrival: <Text style={{ color: C.primary, fontWeight: '700' }}>{samplePred.expectedArrivalBatteryPct}%</Text></Text>
+                    {mlVp ? (
+                      <>
+                        <Text style={s.metaTxt}>
+                          ML Plan: <Text style={{ color: C.indigo, fontWeight: '700' }}>{mlVp.total_distance_km} km • {mlVp.total_energy_used_kwh.toFixed(1)} kWh</Text>
+                        </Text>
+                        <Text style={s.metaTxt}>
+                          ML End SoC: <Text style={{ color: C.primary, fontWeight: '700' }}>{Math.round(mlVp.end_soc_pct)}%</Text>
+                        </Text>
+                      </>
+                    ) : (
+                      <>
+                        <Text style={s.metaTxt}>Offline est. (18km): <Text style={{ color: C.rose, fontWeight: '700' }}>-{samplePred.batteryDropPct}%</Text></Text>
+                        <Text style={s.metaTxt}>Est. Arrival: <Text style={{ color: C.primary, fontWeight: '700' }}>{samplePred.expectedArrivalBatteryPct}%</Text></Text>
+                      </>
+                    )}
                   </View>
                 </TouchableOpacity>
               );
