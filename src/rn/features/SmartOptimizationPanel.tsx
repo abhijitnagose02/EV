@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -14,29 +14,50 @@ import { C, batteryColor, statusColors } from '../theme';
 import { StatusBadge } from '../components';
 import {
   allocateVehicleByLocation,
+  getLocationCoords,
+  getVehicleBusyInfo,
   TripPlanStop,
   VehicleTripPlan,
 } from '../../utils/fleetRecommendations';
-import { estimateDeliveryEtaFromEnergySpeedTraffic } from '../../services/tomtomTraffic';
+import {
+  estimateDeliveryEtaFromEnergySpeedTraffic,
+  fetchTomTomRouteAndTraffic,
+} from '../../services/tomtomTraffic';
 import { ExcelImportModal } from './ExcelImportModal';
-
-const NAGPUR_LOCATIONS = [
-  'MIHAN Central Depot',
-  'Sitabuldi Zero Mile',
-  'Hingna MIDC Hub',
-  'Dharampeth Hub',
-  'Kamptee Road Hub',
-  'Butibori MIDC',
-  'Itwari Market Hub',
-  'Manish Nagar',
-];
+import { LiveNativeMap, STATION_LATLNG } from '../LiveNativeMap';
 
 const POLICY_HUMAN_LABELS: Record<string, string> = {
-  ppo: 'VoltFleet AI Planner',
+  ppo: 'VoltFleet AI Model',
   rolling_horizon: 'Smart Route Optimizer',
   heuristic: 'Energy-First Rule',
   nearest: 'Nearest Vehicle Rule',
 };
+
+function interpolatePolyline(
+  pts: Array<{ latitude: number; longitude: number }>,
+  progressFrac: number
+): { latitude: number; longitude: number } {
+  if (pts.length === 0) return { latitude: 21.1458, longitude: 79.0882 };
+  if (pts.length === 1) return pts[0];
+  const clamped = Math.max(0, Math.min(1, progressFrac));
+  const scaled = clamped * (pts.length - 1);
+  const idx = Math.floor(scaled);
+  const next = Math.min(pts.length - 1, idx + 1);
+  const t = scaled - idx;
+  return {
+    latitude: pts[idx].latitude + (pts[next].latitude - pts[idx].latitude) * t,
+    longitude: pts[idx].longitude + (pts[next].longitude - pts[idx].longitude) * t,
+  };
+}
+
+function addMinutesClock(baseDate: Date, addMin: number): string {
+  const dt = new Date(baseDate.getTime() + addMin * 60_000);
+  const hh = dt.getHours();
+  const mm = dt.getMinutes();
+  const ampm = hh >= 12 ? 'PM' : 'AM';
+  const hh12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${String(hh12).padStart(2, '0')}:${String(mm).padStart(2, '0')} ${ampm}`;
+}
 
 export const SmartOptimizationPanel: React.FC = () => {
   const {
@@ -44,11 +65,14 @@ export const SmartOptimizationPanel: React.FC = () => {
     drivers,
     orders,
     stations,
+    journeys,
     focusedVehicleId,
     setFocusedVehicleId,
     tripPlans,
     updateTripPlanManually,
-    allocateAndScheduleOrder,
+    excludedOrderVehicles,
+    acceptOrderAllocation,
+    rejectOrderAllocation,
     overrideAuditLogs,
     recordOptimizationDecision,
     mlServerUrl,
@@ -60,10 +84,13 @@ export const SmartOptimizationPanel: React.FC = () => {
     mlPlan,
     mlCompare,
     mlSessionId,
+    mlFeedback,
     checkMlHealth,
     syncSyntheticDataToMl,
-    approveAndDispatchMlPlan,
     startMlLiveSession,
+    stepMlLiveSession,
+    learnFromMlFeedback,
+    tomtomApiKey,
     liveTraffic,
     trafficLoading,
     routeTrafficOverlays,
@@ -72,51 +99,213 @@ export const SmartOptimizationPanel: React.FC = () => {
     refreshLiveTrafficForRoute,
   } = useApp();
 
-  // Location-based allocation inputs
-  const [pickupLoc, setPickupLoc] = useState('MIHAN Central Depot');
-  const [dropLoc, setDropLoc] = useState('Sitabuldi Zero Mile');
-  const [cargoWeight, setCargoWeight] = useState('280');
+  const pendingOrders = useMemo(() => orders.filter((o) => o.status === 'Pending'), [orders]);
+  const [selectedPendingId, setSelectedPendingId] = useState<string | null>(
+    pendingOrders[0]?.id || null
+  );
+  const [overrideEvId, setOverrideEvId] = useState<string | null>(null);
+  const [overrideStationId, setOverrideStationId] = useState<string | null>(null);
+  const [showOrderEditor, setShowOrderEditor] = useState(false);
 
-  useEffect(() => {
-    refreshLiveTrafficForRoute(pickupLoc, dropLoc, undefined, true);
-    // Automatically refresh TomTom traffic whenever selected route endpoints change
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pickupLoc, dropLoc]);
+  // 3x Future Simulation Playback State
+  const [simPlaying3x, setSimPlaying3x] = useState(true);
+  const [simTick, setSimTick] = useState(0); // 0..20 steps
+  const [simRoadPolyline, setSimRoadPolyline] = useState<Array<{ latitude: number; longitude: number }>>([]);
 
-  // Inline manual trip editor state
+  // Manual Trip Plan Editor (bottom section)
   const [editingVehicleId, setEditingVehicleId] = useState<string | null>(null);
   const [draftPlan, setDraftPlan] = useState<VehicleTripPlan | null>(null);
   const [excelModalOpen, setExcelModalOpen] = useState(false);
+
+  // Auto-select latest pending order whenever queue changes
+  useEffect(() => {
+    if (pendingOrders.length === 0) {
+      setSelectedPendingId(null);
+      return;
+    }
+    if (!selectedPendingId || !pendingOrders.some((o) => o.id === selectedPendingId)) {
+      setSelectedPendingId(pendingOrders[0].id);
+      setOverrideEvId(null);
+      setShowOrderEditor(false);
+      setSimTick(0);
+    }
+  }, [pendingOrders, selectedPendingId]);
+
+  // Ping ML server quietly on initial Optimize open if idle
+  useEffect(() => {
+    if (mlStatus === 'idle') {
+      checkMlHealth().catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     setEditingVehicleId(null);
     setDraftPlan(null);
   }, [focusedVehicleId]);
 
-  const payloadKg = Math.max(20, Number(cargoWeight) || 250);
-  const liveAllocation = allocateVehicleByLocation({
-    vehicles,
-    drivers,
-    stations,
-    pickupLocation: pickupLoc,
-    dropLocation: dropLoc,
-    payloadKg,
-  });
+  const activeOrder = useMemo(
+    () => pendingOrders.find((o) => o.id === selectedPendingId) || pendingOrders[0] || null,
+    [pendingOrders, selectedPendingId]
+  );
+
+  // Compute AI Allocation for the active pending order with strict Busy EV protection
+  const activeAlloc = useMemo(() => {
+    if (!activeOrder) return null;
+    return allocateVehicleByLocation({
+      vehicles,
+      drivers,
+      stations,
+      journeys,
+      orders,
+      excludedVehicleIds: excludedOrderVehicles[activeOrder.id] || [],
+      pickupLocation: activeOrder.pickupLocation,
+      dropLocation: activeOrder.dropLocation,
+      payloadKg: activeOrder.weightKg,
+      requiresReefer: activeOrder.requiresReefer,
+      distanceOverrideKm: activeOrder.distanceKm,
+    });
+  }, [activeOrder, vehicles, drivers, stations, journeys, orders, excludedOrderVehicles]);
+
+  // Check if ML backend (voltfleet/ML) proposed a vehicle for this order too
+  const mlSuggestedVehicleId = useMemo(() => {
+    if (!activeOrder || !mlPlan) return null;
+    const matchedVp = mlPlan.vehicle_plans.find((vp) =>
+      vp.assigned_jobs.some((aj) => aj.job_id === activeOrder.id)
+    );
+    if (!matchedVp) return null;
+    const num = matchedVp.van_id.replace(/\D/g, '');
+    return `EV-1${num.padStart(2, '0')}`;
+  }, [activeOrder, mlPlan]);
+
+  const baseRec = activeAlloc?.recommendation || activeAlloc?.queuedRecommendation || null;
+  const targetVehicle =
+    (overrideEvId ? vehicles.find((v) => v.id === overrideEvId) : null) ||
+    baseRec?.vehicle ||
+    null;
+
+  const targetBusyInfo = targetVehicle
+    ? getVehicleBusyInfo(targetVehicle, journeys, orders)
+    : null;
+
+  const targetEta = useMemo(() => {
+    if (!targetVehicle || !activeOrder) return null;
+    const dist =
+      baseRec && targetVehicle.id === baseRec.vehicle.id
+        ? baseRec.totalDistanceKm
+        : activeOrder.distanceKm;
+    return estimateDeliveryEtaFromEnergySpeedTraffic({
+      vehicle: targetVehicle,
+      distanceKm: dist,
+      payloadKg: activeOrder.weightKg,
+      requiresReefer: activeOrder.requiresReefer,
+      traffic: liveTraffic,
+      stations,
+    });
+  }, [targetVehicle, activeOrder, baseRec, liveTraffic, stations]);
+
+  // Fetch real TomTom road route polyline for the 3x Future Simulation whenever active order or target EV changes
+  useEffect(() => {
+    if (!activeOrder || !targetVehicle) {
+      setSimRoadPolyline([]);
+      return;
+    }
+    const startCoord = targetBusyInfo?.isBusy
+      ? getLocationCoords(targetBusyInfo.nextFreeLocation)
+      : getLocationCoords(targetVehicle.location, targetVehicle.id);
+    const pickCoord = getLocationCoords(activeOrder.pickupLocation);
+    const dropCoord = getLocationCoords(activeOrder.dropLocation);
+    const chStationId = overrideStationId ?? baseRec?.recommendedStation?.id;
+    const chCoord = chStationId && STATION_LATLNG[chStationId] ? STATION_LATLNG[chStationId] : null;
+
+    const fallbackPts = chCoord
+      ? [startCoord, pickCoord, chCoord, dropCoord]
+      : [startCoord, pickCoord, dropCoord];
+    setSimRoadPolyline(fallbackPts);
+    setSimTick(0);
+
+    let cancelled = false;
+    Promise.all([
+      fetchTomTomRouteAndTraffic({
+        apiKey: tomtomApiKey,
+        originLat: startCoord.latitude,
+        originLon: startCoord.longitude,
+        destLat: pickCoord.latitude,
+        destLon: pickCoord.longitude,
+        fallbackDistanceKm: 5,
+      }),
+      fetchTomTomRouteAndTraffic({
+        apiKey: tomtomApiKey,
+        originLat: pickCoord.latitude,
+        originLon: pickCoord.longitude,
+        destLat: chCoord ? chCoord.latitude : dropCoord.latitude,
+        destLon: chCoord ? chCoord.longitude : dropCoord.longitude,
+        fallbackDistanceKm: activeOrder.distanceKm,
+      }),
+    ])
+      .then(([leg1, leg2]) => {
+        if (cancelled) return;
+        const pts1 = leg1.routePolyline?.length ? leg1.routePolyline : [startCoord, pickCoord];
+        const pts2 = leg2.routePolyline?.length ? leg2.routePolyline : [pickCoord, chCoord || dropCoord];
+        const combined = chCoord ? [...pts1, ...pts2, dropCoord] : [...pts1, ...pts2];
+        if (combined.length >= 2) {
+          setSimRoadPolyline(combined);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeOrder, targetVehicle, targetBusyInfo?.isBusy, targetBusyInfo?.nextFreeLocation, overrideStationId, baseRec?.recommendedStation?.id, tomtomApiKey]);
+
+  // 3x Speed Future Simulation Loop (~550ms per tick = 3x normal step speed)
+  useEffect(() => {
+    if (!simPlaying3x || !activeOrder || !targetVehicle) return;
+    const id = setInterval(() => {
+      setSimTick((prev) => (prev >= 20 ? 0 : prev + 1));
+      if (mlSessionId) {
+        stepMlLiveSession(6.0);
+      }
+    }, 550);
+    return () => clearInterval(id);
+  }, [simPlaying3x, activeOrder, targetVehicle, mlSessionId, stepMlLiveSession]);
+
+  const simProgress = simTick / 20;
+  const simCurrentCoord = useMemo(
+    () => interpolatePolyline(simRoadPolyline, simProgress),
+    [simRoadPolyline, simProgress]
+  );
+
+  const simStageText = useMemo(() => {
+    if (!activeOrder || !targetVehicle) return '';
+    if (targetBusyInfo?.isBusy && simProgress < 0.2) {
+      return `Finishing 1st delivery (${targetBusyInfo.reasonLabel}) before starting...`;
+    }
+    if (simProgress < 0.28) {
+      return `${targetVehicle.id} approaching pickup: ${activeOrder.pickupLocation}`;
+    }
+    if (simProgress < 0.85) {
+      return `En-route to ${activeOrder.dropLocation} • ${targetEta?.effectiveSpeedKmh ?? 28} km/h (${liveTraffic.congestionLevel})`;
+    }
+    return `Arrived at ${activeOrder.dropLocation} • Delivery complete`;
+  }, [activeOrder, targetVehicle, targetBusyInfo, simProgress, targetEta, liveTraffic.congestionLevel]);
+
+  const simLiveBatteryPct = useMemo(() => {
+    if (!targetVehicle || !targetEta) return 85;
+    const startSoc = targetVehicle.currentBatteryPct;
+    return Math.max(5, Math.round(startSoc - targetEta.batteryDropPct * simProgress));
+  }, [targetVehicle, targetEta, simProgress]);
+
+  const simBaseTime = useMemo(() => new Date(), []);
+  const simLiveClock = useMemo(() => {
+    const offset = (targetBusyInfo?.isBusy ? targetBusyInfo.firstDeliveryMin : 0) + Math.round((targetEta?.totalDeliveryTimeMin ?? 30) * simProgress);
+    return addMinutesClock(simBaseTime, offset);
+  }, [simBaseTime, targetBusyInfo, targetEta, simProgress]);
 
   const visiblePlans =
     focusedVehicleId === 'ALL'
       ? tripPlans
       : tripPlans.filter((p) => p.vehicleId === focusedVehicleId);
-
-  const allocEta = liveAllocation.recommendation
-    ? estimateDeliveryEtaFromEnergySpeedTraffic({
-        vehicle: liveAllocation.recommendation.vehicle,
-        distanceKm: liveAllocation.recommendation.totalDistanceKm,
-        payloadKg,
-        traffic: liveTraffic,
-        stations,
-      })
-    : null;
 
   const compareRows = mlCompare
     ? Object.entries(mlCompare.results).filter(([k]) => k !== 'random')
@@ -169,278 +358,24 @@ export const SmartOptimizationPanel: React.FC = () => {
     setDraftPlan(null);
   };
 
+  const feedbackCount = Number(mlFeedback?.num_samples ?? mlFeedback?.count ?? 0);
+
   return (
     <View>
-      {/* Bulk Excel Import Banner for Large EVs & Parcels Batches */}
-      <View style={[s.card, { backgroundColor: '#F0FDF4', borderColor: C.primaryBorder }]}>
-        <View style={s.rowBetween}>
-          <View style={{ flex: 1 }}>
-            <Text style={s.cardTitle}>Bulk Excel Dispatch (EVs &amp; Parcels)</Text>
-            <Text style={s.sub}>
-              Import Excel sheets (.xlsx / .xls / .csv) to add many EVs &amp; assign parcels automatically
-            </Text>
-          </View>
-          <TouchableOpacity style={s.pingBtn} onPress={() => setExcelModalOpen(true)}>
-            <Ionicons name="document-attach-outline" size={14} color={C.primary} />
-            <Text style={s.pingTxt}>Import Excel</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-
-      <ExcelImportModal
-        visible={excelModalOpen}
-        initialMode="auto"
-        onClose={() => setExcelModalOpen(false)}
-      />
-
-      {/* Vehicle Focus Selector (All + Individual EVs) */}
-      <Text style={s.secTitle}>Focus Vehicle</Text>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
-        <TouchableOpacity
-          onPress={() => setFocusedVehicleId('ALL')}
-          style={[s.focusChip, focusedVehicleId === 'ALL' && s.focusChipActive]}
-        >
-          <Ionicons name="apps" size={13} color={focusedVehicleId === 'ALL' ? '#FFFFFF' : C.textSec} />
-          <Text style={[s.focusTxt, focusedVehicleId === 'ALL' && { color: '#FFFFFF' }]}>
-            All Vehicles ({vehicles.length})
-          </Text>
-        </TouchableOpacity>
-        {vehicles.map((v) => {
-          const active = focusedVehicleId === v.id;
-          const sc = statusColors(v.status);
-          return (
-            <TouchableOpacity
-              key={`foc-${v.id}`}
-              onPress={() => setFocusedVehicleId(v.id)}
-              style={[s.focusChip, active && s.focusChipActive]}
-            >
-              <View style={[s.dot, { backgroundColor: active ? '#FFFFFF' : sc.dot }]} />
-              <Text style={[s.focusTxt, active && { color: '#FFFFFF' }]}>
-                {v.id} • {v.currentBatteryPct}%
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
-
-      {/* TomTom Real-Time Traffic & Speed Feed (Pre-configured, zero prompt) */}
-      <View style={[s.card, { borderColor: liveTraffic.source === 'tomtom_live' ? C.primaryBorder : C.border }]}>
-        <View style={s.rowBetween}>
-          <View style={{ flex: 1 }}>
-            <Text style={s.cardTitle}>TomTom Live Route Traffic</Text>
-            <Text style={s.sub}>
-              {liveTraffic.currentSpeedKmh} km/h avg • {liveTraffic.congestionLevel} traffic (+{liveTraffic.trafficDelayMin} min delay)
-            </Text>
-          </View>
-          <View style={{ flexDirection: 'row', gap: 6 }}>
-            <TouchableOpacity
-              style={s.pingBtn}
-              onPress={() => loadDeliveryRoutesTraffic()}
-              disabled={trafficLoading}
-            >
-              <Ionicons name="map-outline" size={14} color={C.primary} />
-              <Text style={s.pingTxt}>Show Traffic</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={s.pingBtn}
-              onPress={() => refreshLiveTrafficForRoute(pickupLoc, dropLoc, liveAllocation.recommendation?.vehicle.id, false)}
-              disabled={trafficLoading}
-            >
-              {trafficLoading ? (
-                <ActivityIndicator size="small" color={C.primary} />
-              ) : (
-                <Ionicons name="refresh" size={14} color={C.primary} />
-              )}
-              <Text style={s.pingTxt}>Refresh</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-        <Text style={[s.sub, { marginTop: 6 }]}>
-          {liveTraffic.source === 'tomtom_live'
-            ? `TomTom live feed • Updated ${liveTraffic.checkedAt}${routeTrafficOverlays.length ? ` • ${routeTrafficOverlays.length} delivery routes mapped` : ''}`
-            : 'Nagpur corridor traffic active — tap Show Traffic to draw live route congestion on the map.'}
-        </Text>
-
-        {trafficZones.some((z) => z.isHighTraffic) && (
-          <View style={s.redZoneWrap}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 5 }}>
-              <Ionicons name="warning" size={13} color="#DC2626" />
-              <Text style={s.redZoneTitle}>High-Traffic Areas (Shown in Red on Map)</Text>
-            </View>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              {trafficZones
-                .filter((z) => z.isHighTraffic)
-                .map((z) => (
-                  <View key={z.id} style={s.redZoneChip}>
-                    <View style={[s.dot, { backgroundColor: '#DC2626' }]} />
-                    <Text style={s.redZoneChipTxt}>
-                      {z.areaName.split(' ')[0]} • {z.currentSpeedKmh} km/h
-                    </Text>
-                  </View>
-                ))}
-            </View>
-          </View>
-        )}
-      </View>
-
-      {/* 1. Location-Based Vehicle Allocation + Busy Check + Battery Drop + Delivery ETA */}
-      <View style={s.card}>
-        <View style={s.rowBetween}>
-          <View style={{ flex: 1 }}>
-            <Text style={s.cardTitle}>Smart Vehicle Allocation by Location</Text>
-            <Text style={s.sub}>Finds the nearest available EV &amp; predicts battery drop</Text>
-          </View>
-          <StatusBadge status={liveAllocation.status} />
-        </View>
-
-        <Text style={s.label}>Pickup Location</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
-          {NAGPUR_LOCATIONS.map((loc) => (
-            <TouchableOpacity
-              key={`p-${loc}`}
-              onPress={() => setPickupLoc(loc)}
-              style={[s.locChip, pickupLoc === loc && s.locChipActive]}
-            >
-              <Text style={[s.locTxt, pickupLoc === loc && { color: '#FFFFFF' }]}>
-                {loc.split(' ')[0]}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-
-        <Text style={s.label}>Delivery Destination</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
-          {NAGPUR_LOCATIONS.map((loc) => (
-            <TouchableOpacity
-              key={`d-${loc}`}
-              onPress={() => setDropLoc(loc)}
-              style={[s.locChip, dropLoc === loc && s.locChipActive]}
-            >
-              <Text style={[s.locTxt, dropLoc === loc && { color: '#FFFFFF' }]}>
-                {loc.split(' ')[0]}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-
-        <View style={s.urlRow}>
-          <Text style={s.sub}>Cargo Weight (kg):</Text>
-          <TextInput
-            style={[s.urlInput, { maxWidth: 90, textAlign: 'center' }]}
-            value={cargoWeight}
-            onChangeText={setCargoWeight}
-            keyboardType="numeric"
-          />
-          <Text style={[s.sub, { flex: 1, textAlign: 'right' }]}>
-            Free Fleet: {liveAllocation.busySummary.available}/{liveAllocation.busySummary.totalFleet}
-          </Text>
-        </View>
-
-        {liveAllocation.allBusy || !liveAllocation.recommendation ? (
-          <View style={s.busyBox}>
-            <View style={s.rowBetween}>
-              <Text style={s.busyTitle}>Vehicles Busy — None Available</Text>
-              <StatusBadge status="Busy" />
-            </View>
-            <Text style={s.busyBody}>{liveAllocation.busyMessage}</Text>
-          </View>
-        ) : (
-          <View style={s.allocResult}>
-            <View style={s.rowBetween}>
-              <Text style={[s.boldTxt, { color: C.primaryDark }]}>
-                Best Match: {liveAllocation.recommendation.vehicle.id} • {liveAllocation.recommendation.driver.name}
-              </Text>
-              <Text style={s.distPill}>{liveAllocation.recommendation.deadheadKm} km away</Text>
-            </View>
-            <Text style={[s.sub, { marginTop: 4, lineHeight: 16 }]}>
-              {liveAllocation.recommendation.reason}
-            </Text>
-
-            <View style={s.batTriple}>
-              <View style={s.batTripleCell}>
-                <Text style={s.sub}>Start Battery</Text>
-                <Text style={s.boldTxt}>{liveAllocation.recommendation.vehicle.currentBatteryPct}%</Text>
-              </View>
-              <View style={s.batTripleCell}>
-                <Text style={s.sub}>Expected Drop</Text>
-                <Text style={[s.boldTxt, { color: C.rose }]}>
-                  -{allocEta?.batteryDropPct ?? liveAllocation.recommendation.batteryDropPct}%
-                </Text>
-              </View>
-              <View style={s.batTripleCell}>
-                <Text style={s.sub}>At Destination</Text>
-                <Text
-                  style={[
-                    s.boldTxt,
-                    { color: batteryColor(allocEta?.expectedArrivalBatteryPct ?? liveAllocation.recommendation.expectedArrivalBatteryPct) },
-                  ]}
-                >
-                  {allocEta?.expectedArrivalBatteryPct ?? liveAllocation.recommendation.expectedArrivalBatteryPct}%
-                </Text>
-              </View>
-            </View>
-
-            {allocEta && (
-              <View style={s.etaBox}>
-                <View style={s.rowBetween}>
-                  <Text style={s.etaTitle}>
-                    ⏱ Est. Delivery Time: {allocEta.totalDeliveryTimeMin} min
-                  </Text>
-                  <Text style={s.distPill}>Arrives ~{allocEta.estimatedArrivalClock}</Text>
-                </View>
-                <Text style={[s.sub, { marginTop: 4, lineHeight: 16, color: C.text }]}>
-                  {allocEta.summaryText}
-                </Text>
-                <View style={s.batTriple}>
-                  <View style={s.batTripleCell}>
-                    <Text style={s.sub}>EV Speed</Text>
-                    <Text style={s.boldTxt}>{allocEta.effectiveSpeedKmh} km/h</Text>
-                  </View>
-                  <View style={s.batTripleCell}>
-                    <Text style={s.sub}>Traffic</Text>
-                    <Text style={[s.boldTxt, { color: allocEta.congestionLevel === 'Smooth' ? C.primary : C.amber }]}>
-                      +{allocEta.trafficDelayMin}m ({allocEta.congestionLevel})
-                    </Text>
-                  </View>
-                  <View style={s.batTripleCell}>
-                    <Text style={s.sub}>Energy</Text>
-                    <Text style={s.boldTxt}>{allocEta.energyRequiredKwh} kWh</Text>
-                  </View>
-                </View>
-              </View>
-            )}
-
-            <TouchableOpacity
-              style={[s.actionBtn, { marginTop: 10 }]}
-              onPress={() =>
-                allocateAndScheduleOrder({
-                  pickupLocation: pickupLoc,
-                  dropLocation: dropLoc,
-                  payloadKg,
-                })
-              }
-            >
-              <Ionicons name="checkmark-circle" size={16} color="#FFFFFF" />
-              <Text style={s.actionTxt}>Allocate EV &amp; Add to Trip Plan</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-      </View>
-
-      {/* 2. Real-World AI Engine Sync Card (Clean plain English) */}
+      {/* 1. VoltFleet Python ML Integration Card */}
       <View style={[s.card, { borderColor: mlStatus === 'connected' ? C.primaryBorder : C.border }]}>
         <View style={s.rowBetween}>
           <View style={{ flex: 1 }}>
-            <Text style={s.cardTitle}>VoltFleet AI Trip Engine</Text>
+            <Text style={s.cardTitle}>VoltFleet AI Model (voltfleet/ML)</Text>
             <Text style={s.sub}>
               {mlStatus === 'connected' && mlHealth
                 ? mlHealth.model_loaded
-                  ? 'Connected • Live AI Route & Energy Optimizer'
-                  : 'Connected • Live Route & Battery Optimizer'
-                : 'Built-in Nagpur Planner (Connect Python server for live AI)'}
+                  ? 'Connected • Central PPO Model Active'
+                  : 'Connected • Smart Horizon ML Optimizer Active'
+                : 'Local AI Ready • Connect ML Server for Live Model Execution'}
             </Text>
           </View>
-          <StatusBadge status={mlStatus === 'connected' ? 'Active' : 'Available'} />
+          <StatusBadge status={mlStatus === 'connected' ? 'Active' : 'Pending'} />
         </View>
 
         <View style={s.urlRow}>
@@ -461,7 +396,7 @@ export const SmartOptimizationPanel: React.FC = () => {
 
         {mlError && (
           <Text style={s.errTxt} numberOfLines={2}>
-            Local planner active ({mlError}). Connect server anytime for live multi-vehicle dispatch.
+            ML server offline ({mlError}) — local AI allocation &amp; 3x simulation active.
           </Text>
         )}
 
@@ -476,7 +411,7 @@ export const SmartOptimizationPanel: React.FC = () => {
             ) : (
               <Ionicons name="sparkles" size={15} color="#FFFFFF" />
             )}
-            <Text style={s.actionTxt}>Generate AI Trip Plan</Text>
+            <Text style={s.actionTxt}>Run ML on {orders.length} Orders</Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={[s.actionBtn, { flex: 1, backgroundColor: C.indigo }]}
@@ -484,15 +419,386 @@ export const SmartOptimizationPanel: React.FC = () => {
             disabled={mlLoading}
           >
             <Ionicons name="play" size={15} color="#FFFFFF" />
-            <Text style={s.actionTxt}>{mlSessionId ? 'Restart Sim' : 'Start Live Sim'}</Text>
+            <Text style={s.actionTxt}>{mlSessionId ? 'Sync ML 3×' : 'Live ML Sim'}</Text>
           </TouchableOpacity>
         </View>
+
+        {/* Live ML Backend Response Display */}
+        {mlPlan && (
+          <View style={s.mlResponseBox}>
+            <View style={s.rowBetween}>
+              <Text style={[s.boldTxt, { color: C.primaryDark }]}>
+                ML Response • {mlPlan.plan_id} ({mlPlan.status})
+              </Text>
+              <TouchableOpacity onPress={learnFromMlFeedback}>
+                <Text style={[s.pingTxt, { color: C.indigo }]}>Train AI ({feedbackCount})</Text>
+              </TouchableOpacity>
+            </View>
+            <Text style={[s.sub, { color: C.text, marginTop: 4 }]}>
+              {Math.round(mlPlan.preview_kpis.done_jobs)}/{Math.round(mlPlan.preview_kpis.total_jobs)} deliveries on time • ₹{Math.round(mlPlan.preview_kpis.energy_cost_inr)} electricity • {mlPlan.preview_kpis.total_energy_kwh.toFixed(1)} kWh • 0 strandings
+            </Text>
+            {mlPlan.explanations.slice(0, 2).map((ex, i) => (
+              <Text key={`mlex-${i}`} style={[s.sub, { marginTop: 3 }]} numberOfLines={2}>
+                • {ex}
+              </Text>
+            ))}
+          </View>
+        )}
       </View>
 
-      {/* Clean Plain-English Planner Comparison */}
+      {/* 2. PENDING ORDERS QUEUE -> 3x FUTURE SIMULATION + COMPLETE REASONING + ACCEPT / REJECT / EDIT */}
+      <View style={[s.card, { borderColor: pendingOrders.length > 0 ? C.indigo : C.border }]}>
+        <View style={s.rowBetween}>
+          <View style={{ flex: 1 }}>
+            <Text style={s.cardTitle}>Pending Orders Review ({pendingOrders.length})</Text>
+            <Text style={s.sub}>
+              Added from Orders tab • Watch 3× future simulation &amp; Accept, Edit, or Reject
+            </Text>
+          </View>
+          <TouchableOpacity style={s.pingBtn} onPress={() => setExcelModalOpen(true)}>
+            <Ionicons name="document-attach-outline" size={14} color={C.primary} />
+            <Text style={s.pingTxt}>Excel</Text>
+          </TouchableOpacity>
+        </View>
+
+        <ExcelImportModal
+          visible={excelModalOpen}
+          initialMode="auto"
+          defaultAutoAllocate={false}
+          onClose={() => setExcelModalOpen(false)}
+        />
+
+        {pendingOrders.length === 0 ? (
+          <Text style={[s.sub, { marginTop: 10, fontStyle: 'italic' }]}>
+            No pending orders right now. Add an order in the Orders tab to review its AI allocation &amp; 3× simulation here.
+          </Text>
+        ) : (
+          <>
+            {/* Pending Order Selector Pills */}
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 10, marginBottom: 8 }}>
+              {pendingOrders.map((po) => {
+                const sel = po.id === activeOrder?.id;
+                return (
+                  <TouchableOpacity
+                    key={po.id}
+                    onPress={() => {
+                      setSelectedPendingId(po.id);
+                      setOverrideEvId(null);
+                      setShowOrderEditor(false);
+                      setSimTick(0);
+                    }}
+                    style={[s.focusChip, sel && { backgroundColor: C.indigo, borderColor: C.indigo }]}
+                  >
+                    <Text style={[s.focusTxt, sel && { color: '#FFFFFF' }]}>
+                      {po.id} • {po.pickupLocation.split(' ')[0]} → {po.dropLocation.split(' ')[0]} ({po.weightKg}kg)
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+
+            {activeOrder && targetVehicle && activeAlloc && (
+              <View>
+                {/* Allocation Header: Free Now vs Only After 1st Delivery */}
+                <View
+                  style={[
+                    s.allocResult,
+                    targetBusyInfo?.isBusy && { backgroundColor: C.amberSoft, borderColor: '#FDE68A' },
+                  ]}
+                >
+                  <View style={s.rowBetween}>
+                    <Text style={[s.boldTxt, { color: targetBusyInfo?.isBusy ? C.amber : C.primaryDark }]}>
+                      {overrideEvId
+                        ? `Manager Selected EV: ${targetVehicle.id}`
+                        : mlSuggestedVehicleId === targetVehicle.id
+                          ? `ML + AI Picked: ${targetVehicle.id}`
+                          : `AI Recommended EV: ${targetVehicle.id}`}
+                    </Text>
+                    <StatusBadge status={targetBusyInfo?.isBusy ? 'Busy' : 'Available'} />
+                  </View>
+
+                  {targetBusyInfo?.isBusy ? (
+                    <Text style={[s.sub, { color: '#92400E', marginTop: 4, lineHeight: 16, fontWeight: '700' }]}>
+                      ⏳ Cannot run concurrently! {targetVehicle.id} is busy with {targetBusyInfo.reasonLabel}. It can start ONLY AFTER 1st delivery completes (~{targetBusyInfo.firstDeliveryMin} min, around {targetBusyInfo.availableAfterClock}). New delivery takes ~{targetEta?.totalDeliveryTimeMin} min (Total: {targetBusyInfo.firstDeliveryMin + (targetEta?.totalDeliveryTimeMin ?? 25)} min).
+                    </Text>
+                  ) : (
+                    <Text style={[s.sub, { color: C.primaryDark, marginTop: 4 }]}>
+                      {targetVehicle.model} • Free now at {targetVehicle.location} ({baseRec?.deadheadKm ?? 1.5} km to pickup)
+                    </Text>
+                  )}
+
+                  {/* Battery Drop & ETA Stats */}
+                  <View style={s.batTriple}>
+                    <View style={s.batTripleCell}>
+                      <Text style={s.sub}>Start EV</Text>
+                      <Text style={s.boldTxt}>{targetVehicle.currentBatteryPct}%</Text>
+                    </View>
+                    <View style={s.batTripleCell}>
+                      <Text style={s.sub}>Bat. Drop</Text>
+                      <Text style={[s.boldTxt, { color: C.rose }]}>
+                        -{targetEta?.batteryDropPct ?? 12}%
+                      </Text>
+                    </View>
+                    <View style={s.batTripleCell}>
+                      <Text style={s.sub}>Arrival</Text>
+                      <Text
+                        style={[
+                          s.boldTxt,
+                          { color: batteryColor(targetEta?.expectedArrivalBatteryPct ?? 75) },
+                        ]}
+                      >
+                        {targetEta?.expectedArrivalBatteryPct ?? 75}%
+                      </Text>
+                    </View>
+                    <View style={s.batTripleCell}>
+                      <Text style={s.sub}>Est. Time</Text>
+                      <Text style={[s.boldTxt, { color: C.indigo }]}>
+                        {targetEta?.totalDeliveryTimeMin ?? 30}m
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+
+                {/* 3x FUTURE DELIVERY SIMULATION MAP PREVIEW (Shows full movement BEFORE acceptance) */}
+                <View style={s.simPreviewCard}>
+                  <View style={[s.rowBetween, { marginBottom: 8 }]}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={s.boldTxt}>Future Delivery Simulation Preview</Text>
+                      <Text style={s.sub}>
+                        Live clock {simLiveClock} • Simulated SoC: {simLiveBatteryPct}%
+                      </Text>
+                    </View>
+                    <View style={s.speed3xBadge}>
+                      <Ionicons name="flash" size={11} color="#FFFFFF" />
+                      <Text style={s.speed3xTxt}>3× SPEED</Text>
+                    </View>
+                  </View>
+
+                  <View style={{ borderRadius: 14, overflow: 'hidden', borderWidth: 1, borderColor: C.border }}>
+                    <LiveNativeMap
+                      height={205}
+                      vehicles={[{ ...targetVehicle, currentBatteryPct: simLiveBatteryPct, status: 'On Journey' }]}
+                      stations={stations}
+                      selectedVehicleId={targetVehicle.id}
+                      showVehicles
+                      showStations
+                      coordOverrides={{ [targetVehicle.id]: simCurrentCoord }}
+                      customPolylineCoords={simRoadPolyline}
+                      focusCoord={simCurrentCoord}
+                      routeStops={[
+                        {
+                          label: activeOrder.pickupLocation.split(' ')[0],
+                          lat: getLocationCoords(activeOrder.pickupLocation).latitude,
+                          lng: getLocationCoords(activeOrder.pickupLocation).longitude,
+                          kind: 'origin',
+                        },
+                        {
+                          label: activeOrder.dropLocation.split(' ')[0],
+                          lat: getLocationCoords(activeOrder.dropLocation).latitude,
+                          lng: getLocationCoords(activeOrder.dropLocation).longitude,
+                          kind: 'dest',
+                        },
+                      ]}
+                      etaLabel={`${targetEta?.totalDeliveryTimeMin ?? 30}m`}
+                    />
+                  </View>
+
+                  {/* 3x Simulation Progress Bar & Playback Controls */}
+                  <View style={s.simProgressTrack}>
+                    <View style={[s.simProgressFill, { width: `${Math.round(simProgress * 100)}%` }]} />
+                  </View>
+                  <Text style={[s.sub, { color: C.text, fontWeight: '700', marginTop: 6 }]}>
+                    {simStageText}
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                    <TouchableOpacity
+                      style={[s.smallBtn, { flex: 1, backgroundColor: simPlaying3x ? C.amberSoft : C.primarySoft }]}
+                      onPress={() => setSimPlaying3x((p) => !p)}
+                    >
+                      <Ionicons name={simPlaying3x ? 'pause' : 'play'} size={14} color={simPlaying3x ? C.amber : C.primary} />
+                      <Text style={[s.smallBtnTxt, { color: simPlaying3x ? C.amber : C.primaryDark }]}>
+                        {simPlaying3x ? 'Pause 3× Sim' : 'Play 3× Sim'}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[s.smallBtn, { flex: 0.8 }]}
+                      onPress={() => {
+                        setSimTick(0);
+                        setSimPlaying3x(true);
+                      }}
+                    >
+                      <Ionicons name="refresh" size={14} color={C.indigo} />
+                      <Text style={[s.smallBtnTxt, { color: C.indigo }]}>Replay 3×</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+
+                {/* COMPLETE REASON EXPLANATION ("Why AI Allotted This EV") */}
+                <View style={s.reasonCard}>
+                  <Text style={[s.boldTxt, { color: C.indigo, marginBottom: 4 }]}>
+                    Why AI Allotted {targetVehicle.id} for {activeOrder.id}:
+                  </Text>
+                  {(baseRec?.reasonsList || []).map((line, i) => (
+                    <Text key={`rsn-${i}`} style={s.reasonLine}>
+                      • {line}
+                    </Text>
+                  ))}
+                  {targetEta && (
+                    <Text style={s.reasonLine}>• Route ETA &amp; Traffic: {targetEta.summaryText}</Text>
+                  )}
+                </View>
+
+                {/* Inline Edit EV Selector (if manager clicks Edit) */}
+                {showOrderEditor && (
+                  <View style={s.editorBox}>
+                    <Text style={s.boldTxt}>Edit Vehicle Allocation for {activeOrder.id}</Text>
+                    <Text style={s.sub}>
+                      Already-busy EVs show remaining time until 1st delivery completes:
+                    </Text>
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 8 }}>
+                      {vehicles
+                        .filter((v) => v.status !== 'Maintenance')
+                        .map((v) => {
+                          const bInfo = getVehicleBusyInfo(v, journeys, orders);
+                          const active = targetVehicle.id === v.id;
+                          return (
+                            <TouchableOpacity
+                              key={`edev-${v.id}`}
+                              onPress={() => setOverrideEvId(v.id)}
+                              style={[
+                                s.stPickBtn,
+                                { borderColor: bInfo.isBusy ? C.amber : C.primary },
+                                active && { backgroundColor: bInfo.isBusy ? C.amber : C.primary },
+                              ]}
+                            >
+                              <Text style={[s.locTxt, active && { color: '#FFFFFF' }]}>
+                                {bInfo.isBusy ? `${v.id} (After 1st +${bInfo.firstDeliveryMin}m)` : `${v.id} (Free ${v.currentBatteryPct}%)`}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                    </ScrollView>
+
+                    <Text style={s.sub}>Optional Charging Stop:</Text>
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 6 }}>
+                      <TouchableOpacity
+                        onPress={() => setOverrideStationId(null)}
+                        style={[s.locChip, !overrideStationId && s.locChipActive]}
+                      >
+                        <Text style={[s.locTxt, !overrideStationId && { color: '#FFFFFF' }]}>Direct</Text>
+                      </TouchableOpacity>
+                      {stations.slice(0, 5).map((st) => (
+                        <TouchableOpacity
+                          key={`edst-${st.id}`}
+                          onPress={() => setOverrideStationId(st.id)}
+                          style={[s.locChip, overrideStationId === st.id && s.locChipActive]}
+                        >
+                          <Text style={[s.locTxt, overrideStationId === st.id && { color: '#FFFFFF' }]}>
+                            {st.name.split(' ')[0]} ({st.availableConnectors}/{st.totalConnectors})
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </ScrollView>
+                  </View>
+                )}
+
+                {/* ACCEPT / EDIT / REJECT BUTTONS */}
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                  <TouchableOpacity
+                    style={[s.actionBtn, { flex: 1.2 }]}
+                    onPress={() => {
+                      acceptOrderAllocation({
+                        orderId: activeOrder.id,
+                        vehicleId: targetVehicle.id,
+                        driverId: baseRec?.driver.id,
+                        stationId: overrideStationId ?? baseRec?.recommendedStation?.id,
+                        queuedAfterFirstDelivery: Boolean(targetBusyInfo?.isBusy),
+                        firstDeliveryMin: targetBusyInfo?.firstDeliveryMin ?? 0,
+                      });
+                      setOverrideEvId(null);
+                      setShowOrderEditor(false);
+                    }}
+                  >
+                    <Ionicons name="checkmark-circle" size={16} color="#FFFFFF" />
+                    <Text style={s.actionTxt}>Accept</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[s.actionBtn, { flex: 0.9, backgroundColor: C.indigo }]}
+                    onPress={() => setShowOrderEditor((e) => !e)}
+                  >
+                    <Ionicons name="create-outline" size={15} color="#FFFFFF" />
+                    <Text style={s.actionTxt}>{showOrderEditor ? 'Done Edit' : 'Edit'}</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[s.actionBtn, { flex: 0.9, backgroundColor: C.rose }]}
+                    onPress={() => {
+                      rejectOrderAllocation(activeOrder.id, targetVehicle.id);
+                      setOverrideEvId(null);
+                      setShowOrderEditor(false);
+                    }}
+                  >
+                    <Ionicons name="close-circle" size={15} color="#FFFFFF" />
+                    <Text style={s.actionTxt}>Reject</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
+          </>
+        )}
+      </View>
+
+      {/* TomTom Live Traffic & Red Areas */}
+      <View style={[s.card, { borderColor: liveTraffic.source === 'tomtom_live' ? C.primaryBorder : C.border }]}>
+        <View style={s.rowBetween}>
+          <View style={{ flex: 1 }}>
+            <Text style={s.cardTitle}>TomTom Live Route Traffic</Text>
+            <Text style={s.sub}>
+              {liveTraffic.currentSpeedKmh} km/h avg • {liveTraffic.congestionLevel} traffic (+{liveTraffic.trafficDelayMin} min delay)
+            </Text>
+          </View>
+          <View style={{ flexDirection: 'row', gap: 6 }}>
+            <TouchableOpacity style={s.pingBtn} onPress={() => loadDeliveryRoutesTraffic()} disabled={trafficLoading}>
+              <Ionicons name="map-outline" size={14} color={C.primary} />
+              <Text style={s.pingTxt}>Show Traffic</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={s.pingBtn}
+              onPress={() => refreshLiveTrafficForRoute('MIHAN Central Depot', 'Sitabuldi Zero Mile', vehicles[0]?.id, false)}
+              disabled={trafficLoading}
+            >
+              <Ionicons name="refresh" size={14} color={C.primary} />
+              <Text style={s.pingTxt}>Refresh</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+        {trafficZones.some((z) => z.isHighTraffic) && (
+          <View style={s.redZoneWrap}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 5 }}>
+              <Ionicons name="warning" size={13} color="#DC2626" />
+              <Text style={s.redZoneTitle}>High-Traffic Red Areas ({routeTrafficOverlays.length} routes mapped)</Text>
+            </View>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {trafficZones
+                .filter((z) => z.isHighTraffic)
+                .map((z) => (
+                  <View key={z.id} style={s.redZoneChip}>
+                    <View style={[s.dot, { backgroundColor: '#DC2626' }]} />
+                    <Text style={s.redZoneChipTxt}>
+                      {z.areaName.split(' ')[0]} • {z.currentSpeedKmh} km/h
+                    </Text>
+                  </View>
+                ))}
+            </View>
+          </View>
+        )}
+      </View>
+
+      {/* ML Efficiency Comparison Table */}
       {compareRows.length > 0 && (
         <View style={s.card}>
-          <Text style={s.cardTitle}>Dispatch Efficiency Comparison</Text>
+          <Text style={s.cardTitle}>ML Policy Benchmark</Text>
           <View style={s.tableHeader}>
             <Text style={[s.tCell, { flex: 1.5, textAlign: 'left', color: C.textMuted }]}>Method</Text>
             <Text style={[s.tCell, { color: C.textMuted }]}>On-Time</Text>
@@ -514,40 +820,34 @@ export const SmartOptimizationPanel: React.FC = () => {
         </View>
       )}
 
-      {/* ML Plan Approval Banner (when generated) */}
-      {mlPlan && (
-        <View style={[s.card, { borderColor: C.primaryBorder, backgroundColor: '#F0FDF4' }]}>
-          <View style={s.rowBetween}>
-            <Text style={s.cardTitle}>AI Dispatch Plan Ready</Text>
-            <StatusBadge status={mlPlan.status === 'DISPATCHED' ? 'Completed' : mlPlan.status === 'APPROVED' ? 'Approved' : 'Pending Review'} />
-          </View>
-          <Text style={[s.sub, { color: C.text, marginTop: 6, lineHeight: 17 }]}>
-            {Math.round(mlPlan.preview_kpis.done_jobs)} of {Math.round(mlPlan.preview_kpis.total_jobs)} deliveries on time • Electricity ₹{Math.round(mlPlan.preview_kpis.energy_cost_inr)} • Zero battery strandings.
+      {/* Vehicle Focus Selector + Confirmed Fleet Trip Plans */}
+      <Text style={s.secTitle}>Confirmed Vehicle Trip Plans</Text>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }}>
+        <TouchableOpacity
+          onPress={() => setFocusedVehicleId('ALL')}
+          style={[s.focusChip, focusedVehicleId === 'ALL' && s.focusChipActive]}
+        >
+          <Text style={[s.focusTxt, focusedVehicleId === 'ALL' && { color: '#FFFFFF' }]}>
+            All Vehicles ({vehicles.length})
           </Text>
-          <TouchableOpacity
-            style={[s.actionBtn, { marginTop: 10 }]}
-            onPress={approveAndDispatchMlPlan}
-            disabled={mlLoading || mlPlan.status === 'DISPATCHED'}
-          >
-            <Ionicons name="checkmark-done" size={16} color="#FFFFFF" />
-            <Text style={s.actionTxt}>
-              {mlPlan.status === 'DISPATCHED' ? 'Dispatched to Drivers' : 'Approve & Send to Drivers'}
-            </Text>
-          </TouchableOpacity>
-        </View>
-      )}
-
-      {/* 3. Complete Vehicle Trip Plans + Manual Editor */}
-      <View style={[s.rowBetween, { marginBottom: 8, marginTop: 4 }]}>
-        <Text style={s.secTitle}>
-          {focusedVehicleId === 'ALL' ? `Complete Fleet Trip Plans (${visiblePlans.length})` : `${focusedVehicleId} Trip Plan`}
-        </Text>
-        {focusedVehicleId !== 'ALL' && (
-          <TouchableOpacity onPress={() => setFocusedVehicleId('ALL')}>
-            <Text style={[s.pingTxt, { color: C.primary }]}>Show All EVs</Text>
-          </TouchableOpacity>
-        )}
-      </View>
+        </TouchableOpacity>
+        {vehicles.map((v) => {
+          const active = focusedVehicleId === v.id;
+          const sc = statusColors(v.status);
+          return (
+            <TouchableOpacity
+              key={`foc-${v.id}`}
+              onPress={() => setFocusedVehicleId(v.id)}
+              style={[s.focusChip, active && s.focusChipActive]}
+            >
+              <View style={[s.dot, { backgroundColor: active ? '#FFFFFF' : sc.dot }]} />
+              <Text style={[s.focusTxt, active && { color: '#FFFFFF' }]}>
+                {v.id} • {v.currentBatteryPct}%
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+      </ScrollView>
 
       {visiblePlans.map((plan) => {
         const isEditing = editingVehicleId === plan.vehicleId && draftPlan;
@@ -571,25 +871,23 @@ export const SmartOptimizationPanel: React.FC = () => {
                   {activePlan.vehicleId} • {activePlan.vehicleModel}
                 </Text>
                 <Text style={s.sub}>
-                  Driver: {activePlan.driverName} • Start: {activePlan.startLocation}
-                  {activePlan.editedManually ? ' • Edited by Manager' : ''}
+                  Driver: {activePlan.driverName} • {activePlan.startLocation}
                 </Text>
               </View>
               <StatusBadge status={activePlan.vehicleStatus} />
             </View>
 
-            {/* Clear Battery Drop Summary */}
             <View style={s.batTriple}>
               <View style={s.batTripleCell}>
                 <Text style={s.sub}>Start SoC</Text>
                 <Text style={s.boldTxt}>{activePlan.startBatteryPct}%</Text>
               </View>
               <View style={s.batTripleCell}>
-                <Text style={s.sub}>Battery Drop</Text>
+                <Text style={s.sub}>Drop</Text>
                 <Text style={[s.boldTxt, { color: C.rose }]}>-{activePlan.expectedBatteryDropPct}%</Text>
               </View>
               <View style={s.batTripleCell}>
-                <Text style={s.sub}>Arrival SoC</Text>
+                <Text style={s.sub}>Arrival</Text>
                 <Text style={[s.boldTxt, { color: batteryColor(activePlan.expectedArrivalBatteryPct) }]}>
                   {activePlan.expectedArrivalBatteryPct}%
                 </Text>
@@ -602,18 +900,11 @@ export const SmartOptimizationPanel: React.FC = () => {
               </View>
             </View>
 
-            {planEta && (
-              <Text style={[s.sub, { marginTop: 7, color: C.textSec }]}>
-                ⏱ ETA {planEta.estimatedArrivalClock} • {planEta.effectiveSpeedKmh} km/h • Traffic +{planEta.trafficDelayMin}m ({planEta.congestionLevel}) • {planEta.energyRequiredKwh} kWh
-              </Text>
-            )}
-
-            {/* Complete Multi-Stop Journey Steps */}
             {activePlan.stops.length === 0 ? (
-              <Text style={[s.sub, { marginTop: 10, fontStyle: 'italic' }]}>
+              <Text style={[s.sub, { marginTop: 9, fontStyle: 'italic' }]}>
                 {activePlan.vehicleStatus === 'Available'
-                  ? 'No deliveries assigned yet — standby & ready for dispatch.'
-                  : `Vehicle is currently ${activePlan.vehicleStatus} (Busy).`}
+                  ? 'Free now — ready for upcoming order allocation.'
+                  : `Currently ${activePlan.vehicleStatus}.`}
               </Text>
             ) : (
               <View style={{ marginTop: 10, gap: 6 }}>
@@ -652,12 +943,10 @@ export const SmartOptimizationPanel: React.FC = () => {
               </View>
             )}
 
-            {/* Manual Trip Plan Editor Controls */}
             {isEditing ? (
               <View style={s.editorBox}>
-                <Text style={[s.boldTxt, { marginBottom: 6 }]}>Manual Trip Editor</Text>
-                <Text style={s.sub}>Add a Power Station Stop (Colored by Live Availability):</Text>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 8 }}>
+                <Text style={[s.boldTxt, { marginBottom: 6 }]}>Add Charging Stop</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
                   {stations.map((st) => {
                     const stCol =
                       st.availableConnectors === 0 || st.availability === 'Offline'
@@ -677,7 +966,6 @@ export const SmartOptimizationPanel: React.FC = () => {
                     );
                   })}
                 </ScrollView>
-
                 <View style={{ flexDirection: 'row', gap: 8 }}>
                   <TouchableOpacity style={[s.actionBtn, { flex: 1 }]} onPress={handleSaveManualEdit}>
                     <Ionicons name="save" size={15} color="#FFFFFF" />
@@ -706,12 +994,12 @@ export const SmartOptimizationPanel: React.FC = () => {
                     recordOptimizationDecision(
                       `TRIP-${plan.vehicleId}`,
                       'Approved',
-                      `Confirmed ${plan.stops.length}-stop trip for ${plan.vehicleId}`
+                      `Approved ${plan.stops.length}-stop plan for ${plan.vehicleId}`
                     )
                   }
                 >
                   <Ionicons name="checkmark-circle-outline" size={15} color={C.primaryDark} />
-                  <Text style={[s.smallBtnTxt, { color: C.primaryDark }]}>Approve Plan</Text>
+                  <Text style={[s.smallBtnTxt, { color: C.primaryDark }]}>Approve</Text>
                 </TouchableOpacity>
               </View>
             )}
@@ -721,7 +1009,7 @@ export const SmartOptimizationPanel: React.FC = () => {
 
       {overrideAuditLogs.length > 0 && (
         <View style={s.card}>
-          <Text style={s.cardTitle}>Recent Manager Trip Updates ({overrideAuditLogs.length})</Text>
+          <Text style={s.cardTitle}>Recent Manager Decisions ({overrideAuditLogs.length})</Text>
           {overrideAuditLogs.slice(0, 3).map((a) => (
             <Text key={a.id} style={[s.sub, { marginTop: 4 }]}>
               {a.timestamp} • {a.decision}: {a.reason}
@@ -739,7 +1027,6 @@ const s = StyleSheet.create({
   cardTitle: { fontSize: 14, fontWeight: '800', color: C.text },
   sub: { fontSize: 11, color: C.textSec },
   boldTxt: { fontSize: 12, fontWeight: '700', color: C.text },
-  label: { fontSize: 11, fontWeight: '700', color: C.textSec, marginTop: 10, marginBottom: 5 },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   focusChip: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: C.border, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 99, marginRight: 8 },
   focusChipActive: { backgroundColor: C.primary, borderColor: C.primary },
@@ -748,20 +1035,24 @@ const s = StyleSheet.create({
   locChip: { paddingHorizontal: 11, paddingVertical: 6, borderRadius: 99, backgroundColor: '#F1F5F9', marginRight: 6 },
   locChipActive: { backgroundColor: C.primary },
   locTxt: { fontSize: 11, fontWeight: '700', color: C.textSec },
-  busyBox: { backgroundColor: C.roseSoft, borderWidth: 1, borderColor: '#FECDD3', borderRadius: 12, padding: 11, marginTop: 10 },
-  busyTitle: { fontSize: 13, fontWeight: '800', color: C.rose },
-  busyBody: { fontSize: 11, color: '#9F1239', marginTop: 4, lineHeight: 16 },
-  allocResult: { backgroundColor: C.primarySoft, borderWidth: 1, borderColor: C.primaryBorder, borderRadius: 12, padding: 11, marginTop: 10 },
-  distPill: { fontSize: 11, fontWeight: '800', color: C.primaryDark, backgroundColor: '#FFFFFF', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 99 },
+  allocResult: { backgroundColor: C.primarySoft, borderWidth: 1, borderColor: C.primaryBorder, borderRadius: 12, padding: 11, marginTop: 4 },
   batTriple: { flexDirection: 'row', gap: 6, marginTop: 10 },
-  batTripleCell: { flex: 1, backgroundColor: '#F8FAFC', borderRadius: 9, borderWidth: 1, borderColor: C.border, padding: 7, alignItems: 'center' },
+  batTripleCell: { flex: 1, backgroundColor: '#FFFFFF', borderRadius: 9, borderWidth: 1, borderColor: C.border, padding: 7, alignItems: 'center' },
+  simPreviewCard: { backgroundColor: '#F8FAFC', borderRadius: 14, borderWidth: 1, borderColor: C.border, padding: 11, marginTop: 10 },
+  speed3xBadge: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: C.indigo, borderRadius: 99, paddingHorizontal: 9, paddingVertical: 4 },
+  speed3xTxt: { fontSize: 10, fontWeight: '800', color: '#FFFFFF' },
+  simProgressTrack: { height: 6, backgroundColor: '#E2E8F0', borderRadius: 3, overflow: 'hidden', marginTop: 10 },
+  simProgressFill: { height: '100%', backgroundColor: C.primary },
+  reasonCard: { backgroundColor: '#EEF2FF', borderWidth: 1, borderColor: '#C7D2FE', borderRadius: 12, padding: 11, marginTop: 10 },
+  reasonLine: { fontSize: 11, color: '#1E1B4B', lineHeight: 17, marginTop: 3 },
+  mlResponseBox: { backgroundColor: '#F0FDF4', borderWidth: 1, borderColor: C.primaryBorder, borderRadius: 10, padding: 10, marginTop: 10 },
   urlRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 },
   urlInput: { flex: 1, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: C.border, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 7, fontSize: 12, color: C.text },
   pingBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: C.primarySoft, borderWidth: 1, borderColor: C.primaryBorder, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 8 },
   pingTxt: { fontSize: 11, fontWeight: '800', color: C.primaryDark },
   errTxt: { fontSize: 11, color: C.amber, marginTop: 6, lineHeight: 15 },
   actionBtn: { backgroundColor: C.primary, borderRadius: 12, paddingVertical: 11, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
-  actionTxt: { color: '#FFFFFF', fontSize: 13, fontWeight: '800' },
+  actionTxt: { color: '#FFFFFF', fontSize: 12, fontWeight: '800' },
   smallBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: C.border, borderRadius: 10, paddingVertical: 9 },
   smallBtnTxt: { fontSize: 12, fontWeight: '700', color: C.primary },
   tableHeader: { flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: C.border, paddingVertical: 8, marginTop: 6 },
@@ -773,8 +1064,6 @@ const s = StyleSheet.create({
   miniIconBtn: { width: 28, height: 28, borderRadius: 8, backgroundColor: '#E2E8F0', alignItems: 'center', justifyContent: 'center' },
   editorBox: { marginTop: 10, backgroundColor: C.amberSoft, borderWidth: 1, borderColor: '#FDE68A', borderRadius: 12, padding: 10 },
   stPickBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#FFFFFF', borderWidth: 1.5, borderRadius: 99, paddingHorizontal: 10, paddingVertical: 6, marginRight: 6 },
-  etaBox: { backgroundColor: '#FFFFFF', borderRadius: 10, borderWidth: 1, borderColor: C.primaryBorder, padding: 10, marginTop: 9 },
-  etaTitle: { fontSize: 13, fontWeight: '800', color: C.indigo },
   redZoneWrap: { marginTop: 9, backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FECACA', borderRadius: 10, padding: 9 },
   redZoneTitle: { fontSize: 11, fontWeight: '800', color: '#B91C1C' },
   redZoneChip: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#FCA5A5', borderRadius: 99, paddingHorizontal: 8, paddingVertical: 3 },

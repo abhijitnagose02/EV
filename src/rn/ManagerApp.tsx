@@ -20,10 +20,8 @@ import { predictTripBatteryDrop } from '../utils/fleetRecommendations';
 import {
   LiveTrackingView,
   DeliveriesView,
-  MaintenanceView,
-  ExpensesView,
-  AlertsView,
-  AnalyticsView,
+  ServiceAndExpensesView,
+  NotificationsModal,
 } from './features/ManagerExtras';
 import {
   AddVehicleModal,
@@ -47,10 +45,7 @@ type Tab =
   | 'charging'
   | 'optimize'
   | 'subscription'
-  | 'maintenance'
-  | 'expenses'
-  | 'analytics'
-  | 'alerts'
+  | 'service_expenses'
   | 'settings';
 
 const TOP_PAD = Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 6 : 8;
@@ -92,6 +87,7 @@ export const ManagerApp: React.FC = () => {
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [editingJourney, setEditingJourney] = useState<Journey | null>(null);
   const [excelImportOpen, setExcelImportOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
 
   const avgBattery = Math.round(vehicles.reduce((a, v) => a + v.currentBatteryPct, 0) / Math.max(1, vehicles.length));
   const availableEvs = vehicles.filter((v) => v.status === 'Available').length;
@@ -145,14 +141,11 @@ export const ManagerApp: React.FC = () => {
     { id: 'fleet', label: 'Fleet', icon: 'car-sport' },
     { id: 'drivers', label: 'Drivers', icon: 'people' },
     { id: 'journeys', label: 'Journeys', icon: 'git-branch' },
-    { id: 'deliveries', label: 'Deliveries', icon: 'cube' },
+    { id: 'deliveries', label: 'Orders', icon: 'cube' },
     { id: 'charging', label: 'Stations', icon: 'flash' },
     { id: 'optimize', label: 'Optimize', icon: 'sparkles' },
     { id: 'subscription', label: 'Plans', icon: 'card' },
-    { id: 'maintenance', label: 'Service', icon: 'construct' },
-    { id: 'expenses', label: 'Expenses', icon: 'wallet' },
-    { id: 'analytics', label: 'Analytics', icon: 'bar-chart' },
-    { id: 'alerts', label: 'Alerts', icon: 'notifications' },
+    { id: 'service_expenses', label: 'Service & Cost', icon: 'construct' },
     { id: 'settings', label: 'Company', icon: 'settings' },
   ];
 
@@ -168,7 +161,7 @@ export const ManagerApp: React.FC = () => {
       <View style={s.header}>
         <Logo size="sm" />
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <TouchableOpacity onPress={() => setTab('alerts')} style={s.iconBtn}>
+          <TouchableOpacity onPress={() => setNotifOpen(true)} style={s.iconBtn}>
             <Ionicons name="notifications-outline" size={19} color={C.text} />
             {unreadCount > 0 && <View style={s.notifDot} />}
           </TouchableOpacity>
@@ -416,11 +409,8 @@ export const ManagerApp: React.FC = () => {
           </>
         )}
 
-        {tab === 'deliveries' && <DeliveriesView />}
-        {tab === 'maintenance' && <MaintenanceView />}
-        {tab === 'expenses' && <ExpensesView />}
-        {tab === 'analytics' && <AnalyticsView />}
-        {tab === 'alerts' && <AlertsView />}
+        {tab === 'deliveries' && <DeliveriesView onOpenOptimize={() => setTab('optimize')} />}
+        {tab === 'service_expenses' && <ServiceAndExpensesView />}
 
         {tab === 'fleet' && (
           <>
@@ -644,6 +634,10 @@ export const ManagerApp: React.FC = () => {
         visible={excelImportOpen}
         initialMode="ev"
         onClose={() => setExcelImportOpen(false)}
+      />
+      <NotificationsModal
+        visible={notifOpen}
+        onClose={() => setNotifOpen(false)}
       />
     </SafeAreaView>
   );

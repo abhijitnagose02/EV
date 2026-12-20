@@ -140,7 +140,7 @@ export type ManagerRoute =
   | 'journeys'
   | 'charging'
   | 'optimization'
-  | 'analytics'
+  | 'service_expenses'
   | 'subscription'
   | 'settings';
 

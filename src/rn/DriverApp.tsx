@@ -8,7 +8,7 @@ import { computeUsableEnergyKwh } from '../utils/smartEvEngine';
 import { LiveNativeMap, resolvePlaceLatLng, STATION_LATLNG } from './LiveNativeMap';
 import { MlDriverLiveView } from '../services/mlApi';
 
-type Tab = 'home' | 'vehicle' | 'journey' | 'deliveries' | 'charging' | 'alerts' | 'history' | 'profile';
+type Tab = 'home' | 'vehicle' | 'journey' | 'deliveries' | 'charging' | 'history' | 'profile';
 const TOP_PAD = Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 6 : 8;
 
 export const DriverApp: React.FC = () => {
@@ -19,14 +19,12 @@ export const DriverApp: React.FC = () => {
     journeys,
     stations,
     deliveries,
-    notifications,
     chargingSessions,
     company,
     transitionJourneyStatus,
     updateDeliveryStatus,
     startChargingSession,
     endChargingSession,
-    markNotificationRead,
     addMaintenanceRecord,
     isOfflineMode,
     setIsOfflineMode,
@@ -64,7 +62,6 @@ export const DriverApp: React.FC = () => {
   }, [mlSessionId, mlLiveState?.t, vehicle?.id, fetchDriverMlView]);
   const myJourneys = journeys.filter((j) => j.driverId === driver?.id);
   const myDeliveries = deliveries.filter((d) => d.driverId === driver?.id);
-  const myNotifs = notifications.filter((n) => n.role === 'driver' || n.role === 'both');
   const activeSession = chargingSessions.find((cs) => cs.active && cs.vehicleId === vehicle.id);
   const current =
     myJourneys.find((j) => j.status === 'Active' || j.status === 'Paused') ||
@@ -459,19 +456,6 @@ export const DriverApp: React.FC = () => {
                   )}
                 </View>
               ))}
-          </>
-        )}
-
-        {tab === 'alerts' && (
-          <>
-            <Text style={s.sectionTitle}>Notifications</Text>
-            {myNotifs.map((n) => (
-              <TouchableOpacity key={n.id} onPress={() => markNotificationRead(n.id)} style={[s.card, !n.read && { borderColor: C.primary }]}>
-                <Text style={s.cardTitle}>{n.title}</Text>
-                <Text style={[s.meta, { marginTop: 4 }]}>{n.message}</Text>
-                <Text style={[s.meta, { marginTop: 6, color: C.textMuted }]}>{n.timestamp}</Text>
-              </TouchableOpacity>
-            ))}
           </>
         )}
 

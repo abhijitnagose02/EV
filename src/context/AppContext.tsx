@@ -285,6 +285,27 @@ interface AppContextValue {
     summaryLines: string[];
   };
 
+  // Manager Order Queue -> Optimize Accept / Reject / Edit + ML Sync
+  createPendingOrder: (params: {
+    customerName: string;
+    pickupLocation: string;
+    dropLocation: string;
+    weightKg: number;
+    packageDetails: string;
+    priority: Delivery['priority'];
+    requiresReefer?: boolean;
+  }) => string;
+  excludedOrderVehicles: Record<string, string[]>;
+  acceptOrderAllocation: (params: {
+    orderId: string;
+    vehicleId: string;
+    driverId?: string;
+    stationId?: string;
+    queuedAfterFirstDelivery?: boolean;
+    firstDeliveryMin?: number;
+  }) => Promise<void>;
+  rejectOrderAllocation: (orderId: string, rejectedVehicleId?: string) => Promise<void>;
+
   // TomTom Live Traffic & Delivery ETA Estimation
   tomtomApiKey: string;
   setTomtomApiKey: (key: string) => void;
@@ -349,6 +370,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [mlSessionPolicy, setMlSessionPolicy] = useState<string | null>(null);
   const [mlLiveState, setMlLiveState] = useState<MlLiveState | null>(null);
   const [mlFeedback, setMlFeedback] = useState<MlFeedbackSummary | null>(null);
+  const [excludedOrderVehicles, setExcludedOrderVehicles] = useState<Record<string, string[]>>({});
   const [focusedVehicleId, setFocusedVehicleId] = useState<string | 'ALL'>('ALL');
   const [tripPlans, setTripPlans] = useState<VehicleTripPlan[]>(() =>
     buildCompleteTripPlans(INITIAL_VEHICLES, INITIAL_DRIVERS, INITIAL_ORDERS, INITIAL_STATIONS)
@@ -487,6 +509,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [addToast]);
 
   const transitionJourneyStatus = useCallback((id: string, status: JourneyStatus) => {
+    const targetJ = journeys.find((j) => j.id === id);
     setJourneys((prev) =>
       prev.map((j) => {
         if (j.id !== id) return j;
@@ -501,9 +524,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ...j, status };
       })
     );
+    if (targetJ) {
+      if (status === 'Active') {
+        setVehicles((prev) => prev.map((v) => (v.id === targetJ.vehicleId ? { ...v, status: 'On Journey' } : v)));
+      } else if (status === 'Completed') {
+        setVehicles((prev) =>
+          prev.map((v) =>
+            v.id === targetJ.vehicleId
+              ? {
+                  ...v,
+                  status: 'Available',
+                  location: targetJ.destination,
+                  currentBatteryPct: targetJ.finalBatteryPct ?? Math.max(15, targetJ.expectedArrivalBatteryPct),
+                }
+              : v
+          )
+        );
+      }
+    }
     const label = status === 'Active' ? 'Journey started / resumed' : `Journey marked ${status}`;
     addToast(label, `${id} status updated.`, 'info');
-  }, [addToast]);
+  }, [journeys, addToast]);
 
   const addStation = useCallback((s: Omit<ChargingStation, 'id'>) => {
     const id = `CS-0${stations.length + 1}`;
@@ -1069,15 +1110,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         vehicles,
         drivers,
         stations,
+        journeys,
+        orders,
         ...params,
       });
 
-      if (outcome.allBusy || !outcome.recommendation) {
+      const rec = outcome.recommendation || outcome.queuedRecommendation;
+      if (!rec) {
         addToast('All Matching EVs Busy', outcome.busyMessage || 'No available vehicle right now.', 'warning');
         return outcome;
       }
-
-      const rec = outcome.recommendation;
       const newOrderId = `ORD-${100 + orders.length + 1}`;
       const newOrder: PDVRPOrder = {
         id: newOrderId,
@@ -1112,13 +1154,203 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       setTripPlans(buildCompleteTripPlans(vehicles, drivers, nextOrders, stations));
       addToast(
-        `${rec.vehicle.id} Allocated`,
-        `${rec.deadheadKm} km away • Battery ${rec.vehicle.currentBatteryPct}% → ${rec.expectedArrivalBatteryPct}% (-${rec.batteryDropPct}%)`,
-        'success'
+        rec.queuedAfterFirstDelivery
+          ? `${rec.vehicle.id} Queued After 1st Delivery`
+          : `${rec.vehicle.id} Allocated`,
+        rec.queuedAfterFirstDelivery
+          ? `1st trip finishes in ~${rec.firstDeliveryEstimatedMin}m (${rec.availableAfterClock}); new delivery ~${rec.estimatedDurationMin}m.`
+          : `${rec.deadheadKm} km away • Battery ${rec.vehicle.currentBatteryPct}% → ${rec.expectedArrivalBatteryPct}% (-${rec.batteryDropPct}%)`,
+        rec.queuedAfterFirstDelivery ? 'warning' : 'success'
       );
       return outcome;
     },
-    [vehicles, drivers, stations, orders, addJourney, addToast]
+    [vehicles, drivers, stations, journeys, orders, addJourney, addToast]
+  );
+
+  const createPendingOrder = useCallback(
+    (params: {
+      customerName: string;
+      pickupLocation: string;
+      dropLocation: string;
+      weightKg: number;
+      packageDetails: string;
+      priority: Delivery['priority'];
+      requiresReefer?: boolean;
+    }): string => {
+      const id = `ORD-${100 + orders.length + deliveries.length + 1}`;
+      const dist = computeNagpurDistanceKm(
+        getLocationCoords(params.pickupLocation),
+        getLocationCoords(params.dropLocation)
+      );
+      const newOrder: PDVRPOrder = {
+        id,
+        type: 'DELIVERY',
+        pickupLocation: params.pickupLocation,
+        dropLocation: params.dropLocation,
+        weightKg: params.weightKg,
+        requiresReefer: Boolean(params.requiresReefer),
+        windowStart: '09:30',
+        windowEnd: '13:30',
+        distanceKm: dist,
+        priority: params.priority,
+        status: 'Pending',
+      };
+      const newDelivery: Delivery = {
+        id,
+        customerName: params.customerName,
+        customerPhone: '+91 98230 44100',
+        pickupLocation: params.pickupLocation,
+        dropLocation: params.dropLocation,
+        packageDetails: params.packageDetails,
+        priority: params.priority,
+        driverId: 'Pending Review',
+        vehicleId: 'Unassigned',
+        expectedTime: '2026-12-20 13:30',
+        status: 'Pending',
+      };
+      const nextOrders = [newOrder, ...orders];
+      setOrders(nextOrders);
+      setDeliveries((prev) => [newDelivery, ...prev]);
+      addToast('Order Added to Optimize', `${id} queued in Optimize for AI allocation & 3x simulation.`, 'success');
+
+      // Feed manager's newly created order straight to voltfleet/ML when server is active
+      if (mlStatus === 'connected') {
+        mlApi
+          .importOrdersCsv(mlServerUrl, nextOrders, Math.min(12, Math.max(3, vehicles.length)), 42)
+          .then((imp) => {
+            setMlScenarioId(imp.scenario_id);
+            return mlApi.proposePlan(mlServerUrl, { scenario_id: imp.scenario_id, seed: 42 }, true);
+          })
+          .then((plan) => setMlPlan(plan))
+          .catch(() => {});
+      }
+      return id;
+    },
+    [orders, deliveries.length, vehicles.length, mlStatus, mlServerUrl, addToast]
+  );
+
+  const acceptOrderAllocation = useCallback(
+    async (params: {
+      orderId: string;
+      vehicleId: string;
+      driverId?: string;
+      stationId?: string;
+      queuedAfterFirstDelivery?: boolean;
+      firstDeliveryMin?: number;
+    }) => {
+      const ord = orders.find((o) => o.id === params.orderId);
+      const veh = vehicles.find((v) => v.id === params.vehicleId);
+      if (!ord || !veh) return;
+
+      const alloc = allocateVehicleByLocation({
+        vehicles: [veh],
+        drivers,
+        stations,
+        journeys,
+        orders,
+        pickupLocation: ord.pickupLocation,
+        dropLocation: ord.dropLocation,
+        payloadKg: ord.weightKg,
+        requiresReefer: ord.requiresReefer,
+        distanceOverrideKm: ord.distanceKm,
+      });
+      const rec = alloc.recommendation || alloc.queuedRecommendation;
+      const driverId = params.driverId || rec?.driver.id || veh.assignedDriverId || drivers[0]?.id || 'DRV-001';
+      const isQueued = params.queuedAfterFirstDelivery ?? Boolean(rec?.queuedAfterFirstDelivery);
+      const waitMin = params.firstDeliveryMin ?? rec?.firstDeliveryEstimatedMin ?? 0;
+
+      const nextOrders = orders.map((o) =>
+        o.id === ord.id ? { ...o, status: 'Assigned' as const, assignedVehicleId: veh.id } : o
+      );
+      setOrders(nextOrders);
+      setDeliveries((prev) =>
+        prev.map((d) =>
+          d.id === ord.id
+            ? {
+                ...d,
+                status: 'Assigned',
+                vehicleId: veh.id,
+                driverId,
+                notes: isQueued
+                  ? `Starts after 1st delivery completes (+${waitMin} min)`
+                  : undefined,
+              }
+            : d
+        )
+      );
+
+      addJourney({
+        driverId,
+        vehicleId: veh.id,
+        origin: ord.pickupLocation,
+        destination: ord.dropLocation,
+        scheduledDeparture: isQueued
+          ? `After 1st trip (${rec?.availableAfterClock || `+${waitMin}m`})`
+          : '2026-12-20 Immediate',
+        expectedArrival: rec?.availableAfterClock || '2026-12-20 12:30',
+        distanceKm: rec?.totalDistanceKm || ord.distanceKm,
+        initialBatteryPct: veh.currentBatteryPct,
+        expectedEnergyKwh: rec?.estimatedEnergyKwh || Number((ord.distanceKm * veh.efficiencyKwhPerKm).toFixed(1)),
+        expectedArrivalBatteryPct: rec?.expectedArrivalBatteryPct ?? Math.max(15, veh.currentBatteryPct - 18),
+        status: 'Scheduled',
+        estimatedDurationMin: rec?.estimatedDurationMin || Math.max(15, Math.round((ord.distanceKm / 24) * 60)),
+        recommendedStationId: params.stationId ?? rec?.recommendedStation?.id,
+      });
+
+      if (!isQueued) {
+        setVehicles((prev) => prev.map((v) => (v.id === veh.id ? { ...v, status: 'On Journey' } : v)));
+      }
+      setTripPlans(buildCompleteTripPlans(vehicles, drivers, nextOrders, stations));
+      recordOptimizationDecision(
+        ord.id,
+        'Approved',
+        isQueued
+          ? `Accepted ${veh.id} for ${ord.id} (after 1st delivery +${waitMin}m)`
+          : `Accepted ${veh.id} for ${ord.id}`
+      );
+
+      if (mlPlan) {
+        try {
+          const mlVan = toMlVanId(veh.id);
+          const modified = await mlApi.modifyPlan(mlServerUrl, mlPlan.plan_id, { [ord.id]: mlVan }, true);
+          const approved = await mlApi.approvePlan(mlServerUrl, modified.plan_id, modified.state_fingerprint);
+          setMlPlan(approved);
+          await mlApi.dispatchPlan(mlServerUrl, approved.plan_id);
+          const fb = await mlApi.getFeedback(mlServerUrl);
+          setMlFeedback(fb);
+        } catch {
+          // Local allocation already succeeded cleanly
+        }
+      }
+    },
+    [orders, vehicles, drivers, stations, journeys, addJourney, recordOptimizationDecision, mlPlan, mlServerUrl]
+  );
+
+  const rejectOrderAllocation = useCallback(
+    async (orderId: string, rejectedVehicleId?: string) => {
+      if (rejectedVehicleId) {
+        setExcludedOrderVehicles((prev) => ({
+          ...prev,
+          [orderId]: [...(prev[orderId] || []), rejectedVehicleId],
+        }));
+      }
+      recordOptimizationDecision(
+        orderId,
+        'Overridden',
+        rejectedVehicleId
+          ? `Manager rejected ${rejectedVehicleId} for ${orderId}; finding next option`
+          : `Manager rejected AI proposal for ${orderId}`
+      );
+      if (mlPlan) {
+        try {
+          const fb = await mlApi.getFeedback(mlServerUrl);
+          setMlFeedback(fb);
+        } catch {
+          // Optional feedback refresh
+        }
+      }
+    },
+    [recordOptimizationDecision, mlPlan, mlServerUrl]
   );
 
   const refreshLiveTrafficForRoute = useCallback(
@@ -1396,11 +1628,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return;
         }
 
-        const candidatePool = mergedVehicles.filter((v) => (assignedCountByEv[v.id] || 0) < 2);
+        const candidatePool = mergedVehicles.filter((v) => (assignedCountByEv[v.id] || 0) < 1);
         const alloc = allocateVehicleByLocation({
           vehicles: candidatePool,
           drivers,
           stations,
+          journeys,
+          orders,
           pickupLocation: order.pickupLocation,
           dropLocation: order.dropLocation,
           payloadKg: order.weightKg,
@@ -1576,6 +1810,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateTripPlanManually,
         allocateAndScheduleOrder,
         importBulkExcelData,
+        createPendingOrder,
+        excludedOrderVehicles,
+        acceptOrderAllocation,
+        rejectOrderAllocation,
         tomtomApiKey,
         setTomtomApiKey,
         liveTraffic,

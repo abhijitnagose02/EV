@@ -1,4 +1,4 @@
-import { ChargingStation, Driver, PDVRPOrder, Vehicle } from '../types';
+import { ChargingStation, Driver, Journey, PDVRPOrder, Vehicle } from '../types';
 import { PLACE_LATLNG, VEHICLE_LATLNG } from '../services/mock/mockData';
 import { estimateSegmentEnergyKwh } from './smartEvEngine';
 
@@ -77,10 +77,19 @@ export function predictTripBatteryDrop(params: {
   };
 }
 
+export interface VehicleBusyInfo {
+  isBusy: boolean;
+  reasonLabel: string;
+  firstDeliveryMin: number;
+  availableAfterClock: string;
+  nextFreeLocation: string;
+}
+
 export interface AssignmentRecommendation {
   vehicle: Vehicle;
   driver: Driver;
   reason: string;
+  reasonsList: string[];
   sufficientBattery: boolean;
   estimatedEnergyKwh: number;
   expectedArrivalBatteryPct: number;
@@ -90,11 +99,17 @@ export interface AssignmentRecommendation {
   totalDistanceKm: number;
   estimatedDurationMin: number;
   recommendedStation?: ChargingStation;
+  queuedAfterFirstDelivery: boolean;
+  firstDeliveryEstimatedMin?: number;
+  firstDeliveryLabel?: string;
+  availableAfterClock?: string;
+  totalWithWaitMin?: number;
 }
 
 export interface LocationAllocationOutcome {
   status: 'Available' | 'Busy';
   allBusy: boolean;
+  queuedAfterFirstDelivery: boolean;
   busySummary: {
     totalFleet: number;
     available: number;
@@ -104,6 +119,88 @@ export interface LocationAllocationOutcome {
   };
   busyMessage?: string;
   recommendation: AssignmentRecommendation | null;
+  queuedRecommendation?: AssignmentRecommendation | null;
+}
+
+function formatClockAfterMin(offsetMin: number): string {
+  const dt = new Date(Date.now() + Math.max(0, offsetMin) * 60_000);
+  const hh = dt.getHours();
+  const mm = dt.getMinutes();
+  const ampm = hh >= 12 ? 'PM' : 'AM';
+  const hh12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${String(hh12).padStart(2, '0')}:${String(mm).padStart(2, '0')} ${ampm}`;
+}
+
+/**
+ * Determines whether an EV is already occupied by an active/scheduled delivery or charging/service,
+ * and estimates when its first delivery will finish.
+ */
+export function getVehicleBusyInfo(
+  vehicle: Vehicle,
+  journeys: Journey[] = [],
+  orders: PDVRPOrder[] = []
+): VehicleBusyInfo {
+  const activeJourney = journeys.find(
+    (j) =>
+      j.vehicleId === vehicle.id &&
+      (j.status === 'Active' || j.status === 'Paused' || j.status === 'Scheduled')
+  );
+  const activeOrder = orders.find(
+    (o) =>
+      o.assignedVehicleId === vehicle.id &&
+      (o.status === 'Assigned' || o.status === 'Picked Up')
+  );
+
+  if (vehicle.status === 'Maintenance') {
+    return {
+      isBusy: true,
+      reasonLabel: 'In Maintenance Bay',
+      firstDeliveryMin: 180,
+      availableAfterClock: formatClockAfterMin(180),
+      nextFreeLocation: vehicle.location,
+    };
+  }
+
+  if (vehicle.status === 'Charging') {
+    const chMin = 24;
+    return {
+      isBusy: true,
+      reasonLabel: 'Currently Charging (~24 min)',
+      firstDeliveryMin: chMin,
+      availableAfterClock: formatClockAfterMin(chMin),
+      nextFreeLocation: vehicle.location,
+    };
+  }
+
+  if (vehicle.status === 'On Journey' || activeJourney || activeOrder) {
+    const estFirstMin = activeJourney
+      ? Math.max(15, activeJourney.estimatedDurationMin || Math.round((activeJourney.distanceKm / 24) * 60))
+      : activeOrder
+        ? Math.max(15, Math.round(((activeOrder.distanceKm || 12) / 24) * 60) + 6)
+        : 28;
+    const label = activeJourney
+      ? `${activeJourney.id} → ${activeJourney.destination}`
+      : activeOrder
+        ? `${activeOrder.id} → ${activeOrder.dropLocation}`
+        : `Active Trip (${vehicle.location})`;
+    const endLoc = activeJourney?.destination || activeOrder?.dropLocation || vehicle.location;
+
+    return {
+      isBusy: true,
+      reasonLabel: `${label} (~${estFirstMin} min)`,
+      firstDeliveryMin: estFirstMin,
+      availableAfterClock: formatClockAfterMin(estFirstMin),
+      nextFreeLocation: endLoc,
+    };
+  }
+
+  return {
+    isBusy: false,
+    reasonLabel: 'Available Now',
+    firstDeliveryMin: 0,
+    availableAfterClock: 'Now',
+    nextFreeLocation: vehicle.location,
+  };
 }
 
 function findBestStationForVehicle(
@@ -128,13 +225,17 @@ function findBestStationForVehicle(
 
 /**
  * Location-aware Available Vehicle Allocation.
- * Strictly filters for `Available` vehicles nearest the pickup location with payload/battery fit.
- * Explicitly reports `Busy` when no available vehicle can handle the trip.
+ * Never allocates an already-busy EV to a new concurrent schedule.
+ * If all matching EVs are busy, provides a queued recommendation explicitly marked ONLY AFTER
+ * the first delivery completes, including estimated time for both deliveries.
  */
 export function allocateVehicleByLocation(params: {
   vehicles: Vehicle[];
   drivers: Driver[];
   stations?: ChargingStation[];
+  journeys?: Journey[];
+  orders?: PDVRPOrder[];
+  excludedVehicleIds?: string[];
   pickupLocation: string;
   dropLocation: string;
   payloadKg?: number;
@@ -145,6 +246,9 @@ export function allocateVehicleByLocation(params: {
     vehicles,
     drivers,
     stations = [],
+    journeys = [],
+    orders = [],
+    excludedVehicleIds = [],
     pickupLocation,
     dropLocation,
     payloadKg = 250,
@@ -152,41 +256,32 @@ export function allocateVehicleByLocation(params: {
     distanceOverrideKm,
   } = params;
 
+  const busyMap: Record<string, VehicleBusyInfo> = {};
+  vehicles.forEach((v) => {
+    busyMap[v.id] = getVehicleBusyInfo(v, journeys, orders);
+  });
+
   const busySummary = {
     totalFleet: vehicles.length,
-    available: vehicles.filter((v) => v.status === 'Available').length,
-    onJourney: vehicles.filter((v) => v.status === 'On Journey').length,
+    available: vehicles.filter((v) => !busyMap[v.id].isBusy).length,
+    onJourney: vehicles.filter((v) => v.status === 'On Journey' || (v.status === 'Available' && busyMap[v.id].isBusy)).length,
     charging: vehicles.filter((v) => v.status === 'Charging').length,
     maintenance: vehicles.filter((v) => v.status === 'Maintenance').length,
   };
 
   const availableDrivers = drivers.filter((d) => d.accountStatus === 'Active');
-  const availableVehicles = vehicles.filter((v) => {
-    if (v.status !== 'Available') return false;
+  const excludedSet = new Set(excludedVehicleIds);
+
+  const compatibleVehicles = vehicles.filter((v) => {
+    if (excludedSet.has(v.id)) return false;
+    if (v.status === 'Maintenance') return false;
     if ((v.maxPayloadKg ?? 750) < payloadKg) return false;
     if (requiresReefer && !v.reeferCapable) return false;
     return true;
   });
 
-  if (availableVehicles.length === 0 || availableDrivers.length === 0) {
-    const busyReasons: string[] = [];
-    if (busySummary.onJourney > 0) busyReasons.push(`${busySummary.onJourney} on trip`);
-    if (busySummary.charging > 0) busyReasons.push(`${busySummary.charging} charging`);
-    if (busySummary.maintenance > 0) busyReasons.push(`${busySummary.maintenance} in service`);
-
-    const msg =
-      busySummary.available === 0
-        ? `All vehicles are currently Busy (${busyReasons.join(', ') || 'none free'}).`
-        : `No free vehicle can carry ${payloadKg} kg${requiresReefer ? ' with cold-chain cooling' : ''} right now (matching EVs are Busy).`;
-
-    return {
-      status: 'Busy',
-      allBusy: true,
-      busySummary,
-      busyMessage: msg,
-      recommendation: null,
-    };
-  }
+  const idleVehicles = compatibleVehicles.filter((v) => !busyMap[v.id].isBusy);
+  const busySchedulableVehicles = compatibleVehicles.filter((v) => busyMap[v.id].isBusy);
 
   const pickupCoord = getLocationCoords(pickupLocation);
   const dropCoord = getLocationCoords(dropLocation);
@@ -195,65 +290,115 @@ export function allocateVehicleByLocation(params: {
       ? distanceOverrideKm
       : computeNagpurDistanceKm(pickupCoord, dropCoord);
 
-  const scored = availableVehicles
-    .map((v) => {
-      const vCoord = getLocationCoords(v.location, v.id);
-      const deadheadKm = computeNagpurDistanceKm(vCoord, pickupCoord);
-      const totalDistanceKm = Number((deadheadKm + deliveryKm).toFixed(1));
-      const dropPred = predictTripBatteryDrop({
-        vehicle: v,
-        distanceKm: totalDistanceKm,
-        payloadKg,
-        requiresReefer,
-      });
-      const recStation = dropPred.needsChargingStop
-        ? findBestStationForVehicle(v, stations, dropCoord)
-        : undefined;
-      const driver =
-        availableDrivers.find((d) => d.id === v.assignedDriverId) ||
-        [...availableDrivers].sort((a, b) => b.avgEfficiencyScore - a.avgEfficiencyScore)[0];
+  const buildCandidate = (v: Vehicle, isQueued: boolean): AssignmentRecommendation & { score: number } => {
+    const bInfo = busyMap[v.id];
+    const startCoord = isQueued
+      ? getLocationCoords(bInfo.nextFreeLocation)
+      : getLocationCoords(v.location, v.id);
+    const deadheadKm = computeNagpurDistanceKm(startCoord, pickupCoord);
+    const totalDistanceKm = Number((deadheadKm + deliveryKm).toFixed(1));
+    const dropPred = predictTripBatteryDrop({
+      vehicle: v,
+      distanceKm: totalDistanceKm,
+      payloadKg,
+      requiresReefer,
+    });
+    const recStation = dropPred.needsChargingStop
+      ? findBestStationForVehicle(v, stations, dropCoord)
+      : undefined;
+    const driver =
+      availableDrivers.find((d) => d.id === v.assignedDriverId) ||
+      [...availableDrivers].sort((a, b) => b.avgEfficiencyScore - a.avgEfficiencyScore)[0];
 
-      // Lower score is better: prioritize sufficient arrival SoC, then closest to pickup location
-      const penalty = dropPred.expectedArrivalBatteryPct < 15 ? 40 : 0;
-      const score = deadheadKm + penalty - v.currentBatteryPct * 0.08;
-      return {
-        v,
-        driver,
-        deadheadKm,
-        totalDistanceKm,
-        dropPred,
-        recStation,
-        score,
-      };
-    })
-    .sort((a, b) => a.score - b.score);
+    const sufficientBattery = dropPred.expectedArrivalBatteryPct >= (v.socMinPct ?? 15);
+    const newDeliveryMin = Math.max(15, Math.round((totalDistanceKm / 24) * 60) + 6 + (recStation ? 20 : 0));
+    const firstMin = isQueued ? bInfo.firstDeliveryMin : 0;
+    const totalWithWaitMin = firstMin + newDeliveryMin;
 
-  const best = scored[0];
-  const sufficientBattery = best.dropPred.expectedArrivalBatteryPct >= (best.v.socMinPct ?? 15);
-  const durationMin = Math.max(15, Math.round((best.totalDistanceKm / 24) * 60) + (best.recStation ? 20 : 0));
+    const skippedBusyNote = vehicles
+      .filter((ov) => ov.id !== v.id && busyMap[ov.id].isBusy && ov.status !== 'Maintenance')
+      .slice(0, 2)
+      .map((ov) => `${ov.id} skipped (Busy: ${busyMap[ov.id].reasonLabel})`);
 
-  const reason = sufficientBattery
-    ? `${best.v.id} (${best.v.location}) is only ${best.deadheadKm} km from ${pickupLocation}. Battery will drop by ~${best.dropPred.batteryDropPct}% (${best.dropPred.startBatteryPct}% → ${best.dropPred.expectedArrivalBatteryPct}% at destination). Driver: ${best.driver.name}.`
-    : `${best.v.id} is closest to ${pickupLocation} (${best.deadheadKm} km away), but trip uses ~${best.dropPred.batteryDropPct}% battery. Recommended quick charge at ${best.recStation?.name || 'nearest station'}.`;
+    const reasonsList: string[] = [
+      isQueued
+        ? `All idle EVs are busy; ${v.id} finishes its 1st delivery (${bInfo.reasonLabel}) around ${bInfo.availableAfterClock} before starting this route.`
+        : `${v.id} is completely free at ${v.location}, only ${deadheadKm} km from pickup (${pickupLocation}).`,
+      `Payload fit: carries ${payloadKg} kg within ${v.maxPayloadKg ?? 750} kg capacity (${v.chargingType}${requiresReefer ? ' • Cold-Chain' : ''}).`,
+      sufficientBattery
+        ? `Battery prediction: ${dropPred.startBatteryPct}% start → -${dropPred.batteryDropPct}% drop → ${dropPred.expectedArrivalBatteryPct}% safe arrival reserve.`
+        : `Low reserve check: -${dropPred.batteryDropPct}% trip drop requires quick charge at ${recStation?.name || 'nearest compatible station'}.`,
+      isQueued
+        ? `Schedule window: 1st delivery ~${firstMin} min + new delivery ~${newDeliveryMin} min = ${totalWithWaitMin} min total.`
+        : `Estimated delivery duration: ~${newDeliveryMin} min (${totalDistanceKm} km total road distance).`,
+      ...skippedBusyNote,
+    ];
+
+    const penalty = (dropPred.expectedArrivalBatteryPct < 15 ? 40 : 0) + firstMin * 0.45;
+    const score = deadheadKm + penalty - v.currentBatteryPct * 0.08;
+
+    return {
+      vehicle: v,
+      driver,
+      reason: reasonsList[0] + ' ' + reasonsList[2],
+      reasonsList,
+      sufficientBattery,
+      estimatedEnergyKwh: dropPred.estimatedEnergyKwh,
+      expectedArrivalBatteryPct: dropPred.expectedArrivalBatteryPct,
+      batteryDropPct: dropPred.batteryDropPct,
+      deadheadKm,
+      deliveryKm,
+      totalDistanceKm,
+      estimatedDurationMin: newDeliveryMin,
+      recommendedStation: recStation,
+      queuedAfterFirstDelivery: isQueued,
+      firstDeliveryEstimatedMin: isQueued ? firstMin : undefined,
+      firstDeliveryLabel: isQueued ? bInfo.reasonLabel : undefined,
+      availableAfterClock: isQueued ? bInfo.availableAfterClock : 'Now',
+      totalWithWaitMin,
+      score,
+    };
+  };
+
+  if (idleVehicles.length > 0 && availableDrivers.length > 0) {
+    const bestIdle = idleVehicles.map((v) => buildCandidate(v, false)).sort((a, b) => a.score - b.score)[0];
+    return {
+      status: 'Available',
+      allBusy: false,
+      queuedAfterFirstDelivery: false,
+      busySummary,
+      recommendation: bestIdle,
+      queuedRecommendation: null,
+    };
+  }
+
+  // No truly idle EV -> check if a busy EV can take it ONLY AFTER its 1st delivery completes
+  if (busySchedulableVehicles.length > 0 && availableDrivers.length > 0) {
+    const bestQueued = busySchedulableVehicles
+      .map((v) => buildCandidate(v, true))
+      .sort((a, b) => (a.totalWithWaitMin ?? 999) - (b.totalWithWaitMin ?? 999))[0];
+
+    const busyMsg = `All free EVs are occupied (${busySummary.onJourney} on delivery, ${busySummary.charging} charging). ${bestQueued.vehicle.id} can only be allotted AFTER its 1st delivery completes (~${bestQueued.firstDeliveryEstimatedMin} min, around ${bestQueued.availableAfterClock}). Est. time for this delivery: ${bestQueued.estimatedDurationMin} min (Total: ${bestQueued.totalWithWaitMin} min).`;
+
+    return {
+      status: 'Busy',
+      allBusy: true,
+      queuedAfterFirstDelivery: true,
+      busySummary,
+      busyMessage: busyMsg,
+      recommendation: null,
+      queuedRecommendation: bestQueued,
+    };
+  }
 
   return {
-    status: 'Available',
-    allBusy: false,
+    status: 'Busy',
+    allBusy: true,
+    queuedAfterFirstDelivery: false,
     busySummary,
-    recommendation: {
-      vehicle: best.v,
-      driver: best.driver,
-      reason,
-      sufficientBattery,
-      estimatedEnergyKwh: best.dropPred.estimatedEnergyKwh,
-      expectedArrivalBatteryPct: best.dropPred.expectedArrivalBatteryPct,
-      batteryDropPct: best.dropPred.batteryDropPct,
-      deadheadKm: best.deadheadKm,
-      deliveryKm,
-      totalDistanceKm: best.totalDistanceKm,
-      estimatedDurationMin: durationMin,
-      recommendedStation: best.recStation,
-    },
+    busyMessage: `No vehicle available right now for ${payloadKg} kg${requiresReefer ? ' (Cold-Chain)' : ''}.`,
+    recommendation: null,
+    queuedRecommendation: null,
   };
 }
 
@@ -323,29 +468,11 @@ export function buildCompleteTripPlans(
     assignedByVehicle[v.id] = [];
   });
 
-  // Allocate orders matching already-assigned vehicles first, then nearest Available EVs
-  const pendingOrders: PDVRPOrder[] = [];
+  // Include only confirmed/assigned orders in committed fleet trip plans;
+  // Pending orders wait in the Optimize queue for explicit Manager Accept / Reject / Edit.
   orders.forEach((o) => {
-    if (o.assignedVehicleId && assignedByVehicle[o.assignedVehicleId]) {
+    if (o.assignedVehicleId && assignedByVehicle[o.assignedVehicleId] && o.status !== 'Pending') {
       assignedByVehicle[o.assignedVehicleId].push(o);
-    } else if (o.status !== 'Completed') {
-      pendingOrders.push(o);
-    }
-  });
-
-  pendingOrders.forEach((o) => {
-    const alloc = allocateVehicleByLocation({
-      vehicles: vehicles.filter((v) => assignedByVehicle[v.id].length < 3),
-      drivers,
-      stations,
-      pickupLocation: o.pickupLocation,
-      dropLocation: o.dropLocation,
-      payloadKg: o.weightKg,
-      requiresReefer: o.requiresReefer,
-      distanceOverrideKm: o.distanceKm,
-    });
-    if (alloc.recommendation) {
-      assignedByVehicle[alloc.recommendation.vehicle.id].push(o);
     }
   });
 

@@ -5,7 +5,7 @@ import { useApp } from '../../context/AppContext';
 import { C } from '../theme';
 import { Vehicle, Driver, Journey } from '../../types';
 import { StatusBadge, BatteryBar } from '../components';
-import { allocateVehicleByLocation, computeNagpurDistanceKm, getLocationCoords, predictTripBatteryDrop } from '../../utils/fleetRecommendations';
+import { allocateVehicleByLocation, computeNagpurDistanceKm, getLocationCoords, getVehicleBusyInfo, predictTripBatteryDrop } from '../../utils/fleetRecommendations';
 import { estimateDeliveryEtaFromEnergySpeedTraffic } from '../../services/tomtomTraffic';
 
 const ModalShell: React.FC<{ visible: boolean; title: string; onClose: () => void; children: React.ReactNode }> = ({
@@ -220,7 +220,7 @@ export const ScheduleJourneyModal: React.FC<{
   onClose: () => void;
   editJourney?: Journey | null;
 }> = ({ visible, onClose, editJourney }) => {
-  const { vehicles, drivers, stations, addJourney, updateJourney, addToast, liveTraffic } = useApp();
+  const { vehicles, drivers, stations, journeys, orders, addJourney, updateJourney, addToast, liveTraffic } = useApp();
   const [origin, setOrigin] = useState(editJourney?.origin || 'MIHAN Central Depot');
   const [destination, setDestination] = useState(editJourney?.destination || 'Sitabuldi Zero Mile');
   const [cargoKg, setCargoKg] = useState('250');
@@ -258,21 +258,27 @@ export const ScheduleJourneyModal: React.FC<{
     vehicles,
     drivers,
     stations,
+    journeys,
+    orders,
     pickupLocation: origin,
     dropLocation: destination,
     payloadKg: payloadNum,
     distanceOverrideKm: routeKm,
   });
 
+  const activeRec = alloc.recommendation || alloc.queuedRecommendation || null;
   const chosenVehicle =
     (manualVehicleId ? vehicles.find((v) => v.id === manualVehicleId) : null) ||
-    alloc.recommendation?.vehicle ||
+    activeRec?.vehicle ||
     null;
+
+  const chosenBusy = chosenVehicle ? getVehicleBusyInfo(chosenVehicle, journeys, orders) : null;
+  const isQueuedAfterFirst = !editJourney && Boolean(chosenBusy?.isBusy);
 
   const chosenDrop = chosenVehicle
     ? predictTripBatteryDrop({
         vehicle: chosenVehicle,
-        distanceKm: alloc.recommendation && chosenVehicle.id === alloc.recommendation.vehicle.id ? alloc.recommendation.totalDistanceKm : routeKm,
+        distanceKm: activeRec && chosenVehicle.id === activeRec.vehicle.id ? activeRec.totalDistanceKm : routeKm,
         payloadKg: payloadNum,
       })
     : null;
@@ -280,7 +286,7 @@ export const ScheduleJourneyModal: React.FC<{
   const chosenEta = chosenVehicle
     ? estimateDeliveryEtaFromEnergySpeedTraffic({
         vehicle: chosenVehicle,
-        distanceKm: alloc.recommendation && chosenVehicle.id === alloc.recommendation.vehicle.id ? alloc.recommendation.totalDistanceKm : routeKm,
+        distanceKm: activeRec && chosenVehicle.id === activeRec.vehicle.id ? activeRec.totalDistanceKm : routeKm,
         payloadKg: payloadNum,
         traffic: liveTraffic,
         stations,
@@ -289,21 +295,22 @@ export const ScheduleJourneyModal: React.FC<{
 
   const chosenDriver = chosenVehicle
     ? drivers.find((d) => d.id === chosenVehicle.assignedDriverId) || drivers.find((d) => d.accountStatus === 'Active')
-    : alloc.recommendation?.driver || null;
+    : activeRec?.driver || null;
 
-  const effectiveStationId = manualStationId ?? alloc.recommendation?.recommendedStation?.id;
-  const isBusyBlocked = !editJourney && alloc.allBusy && !manualVehicleId;
+  const effectiveStationId = manualStationId ?? activeRec?.recommendedStation?.id;
+  const isHardBlocked = !chosenVehicle || !chosenDriver || !chosenDrop || chosenVehicle.status === 'Maintenance';
 
   const handleSchedule = () => {
     if (!origin.trim() || !destination.trim()) return;
-    if (isBusyBlocked || !chosenVehicle || !chosenDriver || !chosenDrop) {
-      addToast('All Vehicles Busy', alloc.busyMessage || 'No available vehicle right now.', 'warning');
+    if (isHardBlocked || !chosenVehicle || !chosenDriver || !chosenDrop) {
+      addToast('No Compatible EV', alloc.busyMessage || 'No available vehicle right now.', 'warning');
       return;
     }
 
-    const totalKm = alloc.recommendation && chosenVehicle.id === alloc.recommendation.vehicle.id
-      ? alloc.recommendation.totalDistanceKm
+    const totalKm = activeRec && chosenVehicle.id === activeRec.vehicle.id
+      ? activeRec.totalDistanceKm
       : routeKm;
+    const estDur = chosenEta?.totalDeliveryTimeMin ?? Math.max(15, Math.round((totalKm / 24) * 60));
 
     if (editJourney) {
       updateJourney(editJourney.id, {
@@ -316,28 +323,41 @@ export const ScheduleJourneyModal: React.FC<{
         initialBatteryPct: chosenVehicle.currentBatteryPct,
         expectedEnergyKwh: chosenDrop.estimatedEnergyKwh,
         expectedArrivalBatteryPct: chosenDrop.expectedArrivalBatteryPct,
-        estimatedDurationMin: Math.max(15, Math.round((totalKm / 24) * 60)),
+        estimatedDurationMin: estDur,
         recommendedStationId: effectiveStationId,
       });
       onClose();
       return;
     }
 
+    const finalDeparture = isQueuedAfterFirst && chosenBusy
+      ? `After 1st trip (${chosenBusy.availableAfterClock})`
+      : departure;
+
     addJourney({
       driverId: chosenDriver.id,
       vehicleId: chosenVehicle.id,
       origin: origin.trim(),
       destination: destination.trim(),
-      scheduledDeparture: departure,
-      expectedArrival: departure.replace(/\d{2}:\d{2}/, '12:30'),
+      scheduledDeparture: finalDeparture,
+      expectedArrival: isQueuedAfterFirst && chosenBusy
+        ? `~${chosenBusy.firstDeliveryMin + estDur}m total`
+        : departure.replace(/\d{2}:\d{2}/, '12:30'),
       distanceKm: totalKm,
       initialBatteryPct: chosenVehicle.currentBatteryPct,
       expectedEnergyKwh: chosenDrop.estimatedEnergyKwh,
       expectedArrivalBatteryPct: chosenDrop.expectedArrivalBatteryPct,
       status: 'Scheduled',
-      estimatedDurationMin: Math.max(15, Math.round((totalKm / 24) * 60)),
+      estimatedDurationMin: estDur,
       recommendedStationId: effectiveStationId,
     });
+    if (isQueuedAfterFirst && chosenBusy) {
+      addToast(
+        `${chosenVehicle.id} Queued After 1st Delivery`,
+        `Starts after ${chosenBusy.reasonLabel} finishes (~${chosenBusy.firstDeliveryMin}m). New trip takes ~${estDur}m.`,
+        'info'
+      );
+    }
     onClose();
   };
 
@@ -374,30 +394,25 @@ export const ScheduleJourneyModal: React.FC<{
         </View>
       </View>
 
-      {/* Location Allocation Result or Busy Status */}
-      {isBusyBlocked ? (
-        <View style={[s.recBox, { backgroundColor: C.roseSoft, borderColor: '#FECDD3' }]}>
+      {/* Location Allocation Result or Busy After-1st-Delivery Guard */}
+      {chosenVehicle && chosenDrop ? (
+        <View style={[s.recBox, isQueuedAfterFirst && { backgroundColor: C.amberSoft, borderColor: '#FDE68A' }]}>
           <View style={s.rowBetween}>
-            <Text style={[s.recTitle, { color: C.rose }]}>No Available Vehicle</Text>
-            <StatusBadge status="Busy" />
-          </View>
-          <Text style={s.recText}>{alloc.busyMessage}</Text>
-          <Text style={[s.recMeta, { color: C.rose }]}>
-            Busy Fleet: {alloc.busySummary.onJourney} On Trip • {alloc.busySummary.charging} Charging • {alloc.busySummary.maintenance} In Service
-          </Text>
-        </View>
-      ) : chosenVehicle && chosenDrop ? (
-        <View style={s.recBox}>
-          <View style={s.rowBetween}>
-            <Text style={s.recTitle}>
-              {manualVehicleId ? 'Manual Vehicle Selected' : 'Nearest Available Vehicle'} • {chosenVehicle.id}
+            <Text style={[s.recTitle, isQueuedAfterFirst && { color: C.amber }]}>
+              {isQueuedAfterFirst
+                ? `Only After 1st Delivery • ${chosenVehicle.id}`
+                : manualVehicleId
+                  ? `Manual Vehicle Selected • ${chosenVehicle.id}`
+                  : `Available Vehicle Matched • ${chosenVehicle.id}`}
             </Text>
-            <StatusBadge status={chosenDrop.reserveStatus === 'Critical' ? 'Busy' : chosenVehicle.status} />
+            <StatusBadge status={isQueuedAfterFirst ? 'Busy' : chosenVehicle.status} />
           </View>
           <Text style={s.recText}>
-            {alloc.recommendation && chosenVehicle.id === alloc.recommendation.vehicle.id
-              ? alloc.recommendation.reason
-              : `${chosenVehicle.model} at ${chosenVehicle.location}. Estimated route: ${routeKm} km with ${chosenDriver?.name || 'Driver'}.`}
+            {isQueuedAfterFirst && chosenBusy
+              ? `${chosenVehicle.id} is already busy on ${chosenBusy.reasonLabel}. It CANNOT start now — it can only be allotted AFTER the 1st delivery completes (~${chosenBusy.firstDeliveryMin} min, around ${chosenBusy.availableAfterClock}).`
+              : activeRec && chosenVehicle.id === activeRec.vehicle.id
+                ? activeRec.reason
+                : `${chosenVehicle.model} at ${chosenVehicle.location}. Estimated route: ${routeKm} km with ${chosenDriver?.name || 'Driver'}.`}
           </Text>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: C.primaryBorder }}>
             <Text style={s.recMeta}>Start: {chosenDrop.startBatteryPct}%</Text>
@@ -406,14 +421,23 @@ export const ScheduleJourneyModal: React.FC<{
           </View>
           {chosenEta && (
             <Text style={[s.recMeta, { color: C.indigo, marginTop: 6 }]}>
-              ⏱ Est. Delivery Time: {chosenEta.totalDeliveryTimeMin} min (Arrives ~{chosenEta.estimatedArrivalClock} • {chosenEta.effectiveSpeedKmh} km/h • +{chosenEta.trafficDelayMin}m {chosenEta.congestionLevel} traffic)
+              ⏱ New Delivery Est.: {chosenEta.totalDeliveryTimeMin} min ({chosenEta.effectiveSpeedKmh} km/h • +{chosenEta.trafficDelayMin}m {chosenEta.congestionLevel})
+              {isQueuedAfterFirst && chosenBusy ? ` • Total incl. 1st delivery: ${chosenBusy.firstDeliveryMin + chosenEta.totalDeliveryTimeMin} min` : ` • ETA ~${chosenEta.estimatedArrivalClock}`}
             </Text>
           )}
         </View>
-      ) : null}
+      ) : (
+        <View style={[s.recBox, { backgroundColor: C.roseSoft, borderColor: '#FECDD3' }]}>
+          <View style={s.rowBetween}>
+            <Text style={[s.recTitle, { color: C.rose }]}>No Vehicle Ready</Text>
+            <StatusBadge status="Busy" />
+          </View>
+          <Text style={s.recText}>{alloc.busyMessage}</Text>
+        </View>
+      )}
 
-      {/* Manual Override: Choose Vehicle & Charging Stop */}
-      <Text style={s.label}>Change Vehicle Manually (Optional)</Text>
+      {/* Manual Override: Choose Vehicle (Free vs After 1st Delivery) */}
+      <Text style={s.label}>Change Vehicle Manually (Free Now or Queued After 1st Delivery)</Text>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
         <TouchableOpacity
           onPress={() => setManualVehicleId(null)}
@@ -422,17 +446,18 @@ export const ScheduleJourneyModal: React.FC<{
           <Text style={[s.chipTxt, !manualVehicleId && { color: '#FFFFFF' }]}>Auto Best</Text>
         </TouchableOpacity>
         {vehicles.map((v) => {
-          const disabled = v.status !== 'Available';
+          const bInfo = getVehicleBusyInfo(v, journeys, orders);
+          const isMaint = v.status === 'Maintenance';
           const active = manualVehicleId === v.id;
           return (
             <TouchableOpacity
               key={`pick-${v.id}`}
-              disabled={disabled && !editJourney}
+              disabled={isMaint && !editJourney}
               onPress={() => setManualVehicleId(v.id)}
-              style={[s.chip, active && s.chipActive, disabled && !editJourney && { opacity: 0.45 }]}
+              style={[s.chip, active && s.chipActive, isMaint && !editJourney && { opacity: 0.4 }]}
             >
               <Text style={[s.chipTxt, active && { color: '#FFFFFF' }]}>
-                {v.id} ({v.status === 'Available' ? `${v.currentBatteryPct}%` : 'Busy'})
+                {isMaint ? `${v.id} (Service)` : bInfo.isBusy ? `${v.id} (Busy +${bInfo.firstDeliveryMin}m)` : `${v.id} (Free ${v.currentBatteryPct}%)`}
               </Text>
             </TouchableOpacity>
           );
@@ -464,11 +489,17 @@ export const ScheduleJourneyModal: React.FC<{
       </ScrollView>
 
       <TouchableOpacity
-        style={[s.primaryBtn, isBusyBlocked && { backgroundColor: C.textMuted }]}
+        style={[s.primaryBtn, isHardBlocked && { backgroundColor: C.textMuted }]}
         onPress={handleSchedule}
       >
         <Text style={s.primaryBtnTxt}>
-          {isBusyBlocked ? 'Busy — Cannot Schedule Now' : editJourney ? 'Save Edited Trip Plan' : 'Confirm & Schedule Trip'}
+          {isHardBlocked
+            ? 'Unavailable — Cannot Schedule Now'
+            : editJourney
+              ? 'Save Edited Trip Plan'
+              : isQueuedAfterFirst && chosenBusy
+                ? `Queue After 1st Delivery (+${chosenBusy.firstDeliveryMin}m)`
+                : 'Confirm & Schedule Trip'}
         </Text>
       </TouchableOpacity>
     </ModalShell>

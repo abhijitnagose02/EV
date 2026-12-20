@@ -28,12 +28,14 @@ import {
 interface ExcelImportModalProps {
   visible: boolean;
   initialMode?: 'auto' | 'ev' | 'parcel';
+  defaultAutoAllocate?: boolean;
   onClose: () => void;
 }
 
 export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   visible,
   initialMode = 'auto',
+  defaultAutoAllocate = true,
   onClose,
 }) => {
   const { importBulkExcelData, addToast } = useApp();
@@ -42,7 +44,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   const [sheetText, setSheetText] = useState('');
   const [pickedFileName, setPickedFileName] = useState<string | null>(null);
   const [parsed, setParsed] = useState<ExcelParseResult | null>(null);
-  const [autoAllocate, setAutoAllocate] = useState(true);
+  const [autoAllocate, setAutoAllocate] = useState(defaultAutoAllocate);
   const [importResult, setImportResult] = useState<{
     addedEvs: number;
     addedParcels: number;
